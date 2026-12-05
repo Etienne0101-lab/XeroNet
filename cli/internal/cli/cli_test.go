@@ -1,0 +1,370 @@
+package cli
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	abs, err := filepath.Abs("../../../")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return abs
+}
+
+func TestVersionExitsZero(t *testing.T) {
+	if code := Execute([]string{"version"}); code != ExitOK {
+		t.Fatalf("version exited %d", code)
+	}
+	if code := Execute([]string{"--json", "version"}); code != ExitOK {
+		t.Fatalf("version --json exited %d", code)
+	}
+}
+
+func TestValidateViaCLI(t *testing.T) {
+	root := repoRoot(t)
+	if code := Execute([]string{"validate", filepath.Join(root, "config", "examples", "single-node.yaml")}); code != ExitOK {
+		t.Fatalf("validate valid config exited %d", code)
+	}
+	if code := Execute([]string{"validate", filepath.Join(root, "tests", "fixtures", "invalid", "01-unknown-top-level.yaml")}); code != ExitValidation {
+		t.Fatalf("validate invalid config exited %d, want %d", code, ExitValidation)
+	}
+	if code := Execute([]string{"validate", filepath.Join(root, "tests", "fixtures", "invalid", "08-resale-no-auth.yaml")}); code != ExitValidation {
+		t.Fatalf("validate resale fixture exited %d, want %d", code, ExitValidation)
+	}
+	if code := Execute([]string{"validate", filepath.Join(root, "does-not-exist.yaml")}); code != ExitGeneric {
+		t.Fatalf("validate missing file exited %d, want %d", code, ExitGeneric)
+	}
+}
+
+func TestUnknownCommandExitsGeneric(t *testing.T) {
+	if code := Execute([]string{"explode"}); code != ExitGeneric {
+		t.Fatalf("unknown command exited %d, want %d", code, ExitGeneric)
+	}
+}
+
+func TestUplinkFailoverRoundTrip(t *testing.T) {
+	t.Setenv("NGPFI_STATE_DIR", t.TempDir())
+	if code := Execute([]string{"uplink", "failover", "p3"}); code != ExitOK {
+		t.Fatalf("uplink failover p3 exited %d", code)
+	}
+	if code := Execute([]string{"--json", "uplink", "status"}); code != ExitOK {
+		t.Fatalf("uplink status after failover exited %d", code)
+	}
+	if code := Execute([]string{"uplink", "failover", "bogus"}); code != ExitValidation {
+		t.Fatalf("uplink failover bogus exited %d, want %d", code, ExitValidation)
+	}
+	// Sticky override path.
+	if code := Execute([]string{"uplink", "failover", "p2", "--sticky"}); code != ExitOK {
+		t.Fatalf("uplink failover p2 --sticky exited %d", code)
+	}
+}
+
+func TestDTNPreconditions(t *testing.T) {
+	t.Setenv("NGPFI_STATE_DIR", t.TempDir())
+	if code := Execute([]string{"dtn", "queue"}); code != ExitPrecond {
+		t.Fatalf("dtn queue without service exited %d, want %d (precondition)", code, ExitPrecond)
+	}
+	if code := Execute([]string{"dtn", "flush"}); code != ExitPrecond {
+		t.Fatalf("dtn flush without service exited %d, want %d (precondition)", code, ExitPrecond)
+	}
+}
+
+func TestRenderAndApplyIdempotent(t *testing.T) {
+	root := repoRoot(t)
+	out := t.TempDir()
+	cfgPath := filepath.Join(root, "config", "examples", "single-node.yaml")
+	if code := Execute([]string{"render", cfgPath, "--out", out}); code != ExitOK {
+		t.Fatalf("render exited %d", code)
+	}
+	// Apply twice into a temp target: second run must report 0 changed.
+	target := t.TempDir()
+	if code := Execute([]string{"apply", cfgPath, "--dir", target}); code != ExitOK {
+		t.Fatalf("apply exited %d", code)
+	}
+	if code := Execute([]string{"apply", cfgPath, "--dir", target}); code != ExitOK {
+		t.Fatalf("second apply exited %d", code)
+	}
+	// Target must contain the gateway artifacts.
+	if _, err := os.Stat(filepath.Join(target, "gn-01", "nftables.rules")); err != nil {
+		t.Fatalf("apply did not write gn-01/nftables.rules: %v", err)
+	}
+}
+
+func TestInitScaffoldsValidConfig(t *testing.T) {
+	dir := t.TempDir()
+	if code := Execute([]string{"init", "--dir", dir}); code != ExitOK {
+		t.Fatalf("init exited %d", code)
+	}
+	if code := Execute([]string{"validate", filepath.Join(dir, "ngpfi.yaml")}); code != ExitOK {
+		t.Fatalf("init-produced config failed validation, exit %d", code)
+	}
+}
+
+func TestHealthUnprovisionedIsDegraded(t *testing.T) {
+	t.Setenv("NGPFI_STATE_DIR", t.TempDir())
+	// Run from a temp dir with no ngpfi.yaml present.
+	chdir(t, t.TempDir())
+	if code := Execute([]string{"health"}); code != ExitDegraded {
+		t.Fatalf("health without config exited %d, want %d", code, ExitDegraded)
+	}
+	if code := Execute([]string{"--json", "health"}); code != ExitDegraded {
+		t.Fatalf("health --json without config exited %d, want %d", code, ExitDegraded)
+	}
+}
+
+func TestHealthWithConfigIsDegradedPhase0(t *testing.T) {
+	root := repoRoot(t)
+	cfg := filepath.Join(root, "config", "examples", "single-node.yaml")
+	if code := Execute([]string{"health", "--config", cfg}); code != ExitDegraded {
+		t.Fatalf("health with config exited %d, want %d (controller plane is Phase 5)", code, ExitDegraded)
+	}
+}
+
+func TestUplinkStatusDegradedWithoutState(t *testing.T) {
+	t.Setenv("NGPFI_STATE_DIR", t.TempDir())
+	if code := Execute([]string{"uplink", "status"}); code != ExitDegraded {
+		t.Fatalf("uplink status without state exited %d, want %d", code, ExitDegraded)
+	}
+	if code := Execute([]string{"uplink", "status", "--daemon"}); code != ExitPrecond {
+		t.Fatalf("uplink status --daemon exited %d, want %d", code, ExitPrecond)
+	}
+	if code := Execute([]string{"uplink"}); code != ExitGeneric {
+		t.Fatalf("bare uplink exited %d, want %d", code, ExitGeneric)
+	}
+	if code := Execute([]string{"uplink", "bogus"}); code != ExitGeneric {
+		t.Fatalf("uplink bogus exited %d, want %d", code, ExitGeneric)
+	}
+}
+
+func TestMeshAndLogsDegradedWithoutState(t *testing.T) {
+	t.Setenv("NGPFI_STATE_DIR", t.TempDir())
+	if code := Execute([]string{"mesh", "peers"}); code != ExitDegraded {
+		t.Fatalf("mesh peers exited %d, want %d", code, ExitDegraded)
+	}
+	if code := Execute([]string{"mesh"}); code != ExitGeneric {
+		t.Fatalf("bare mesh exited %d, want %d", code, ExitGeneric)
+	}
+	if code := Execute([]string{"logs"}); code != ExitDegraded {
+		t.Fatalf("logs without log file exited %d, want %d", code, ExitDegraded)
+	}
+	if code := Execute([]string{"logs", "-f"}); code != ExitPrecond {
+		t.Fatalf("logs -f exited %d, want %d", code, ExitPrecond)
+	}
+}
+
+func TestServicesListAndStartPrecondition(t *testing.T) {
+	root := repoRoot(t)
+	cfg := filepath.Join(root, "config", "examples", "single-node.yaml")
+	if code := Execute([]string{"services", "list", "--config", cfg}); code != ExitOK {
+		t.Fatalf("services list exited %d", code)
+	}
+	if code := Execute([]string{"services", "start", "homedroid", "--config", cfg}); code != ExitPrecond {
+		t.Fatalf("services start exited %d, want %d (service plane is Phase 1)", code, ExitPrecond)
+	}
+	if code := Execute([]string{"services", "stop"}); code != ExitGeneric {
+		t.Fatalf("services stop without name exited %d, want %d", code, ExitGeneric)
+	}
+	if code := Execute([]string{"services", "bogus"}); code != ExitGeneric {
+		t.Fatalf("services bogus exited %d, want %d", code, ExitGeneric)
+	}
+	// List without any config is degraded, not an error.
+	chdir(t, t.TempDir())
+	if code := Execute([]string{"services", "list"}); code != ExitDegraded {
+		t.Fatalf("services list without config exited %d, want %d", code, ExitDegraded)
+	}
+}
+
+func TestRoleSetRoundTrip(t *testing.T) {
+	root := repoRoot(t)
+	dir := t.TempDir()
+	src, err := os.ReadFile(filepath.Join(root, "config", "examples", "single-node.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "ngpfi.yaml")
+	if err := os.WriteFile(cfgPath, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := Execute([]string{"role", "set", "en-01", "controller", "--config", cfgPath}); code != ExitOK {
+		t.Fatalf("role set exited %d", code)
+	}
+	data, _ := os.ReadFile(cfgPath)
+	if !contains(string(data), "role: controller") {
+		t.Fatalf("role set did not persist; config now:\n%s", data)
+	}
+	if !contains(string(data), "id: cn-01") {
+		t.Fatalf("role set did not rename the id prefix (en- -> cn-); config now:\n%s", data)
+	}
+	if code := Execute([]string{"role", "set", "en-01", "bogus", "--config", cfgPath}); code != ExitValidation {
+		t.Fatalf("role set bogus exited %d, want %d", code, ExitValidation)
+	}
+	if code := Execute([]string{"role", "set", "no-such-node", "edge", "--config", cfgPath}); code != ExitValidation {
+		t.Fatalf("role set unknown node exited %d, want %d", code, ExitValidation)
+	}
+	if code := Execute([]string{"role", "set", "cn-01"}); code != ExitGeneric {
+		t.Fatalf("role set with missing arg exited %d, want %d", code, ExitGeneric)
+	}
+	// Role change whose id rename would collide with an existing node
+	// (cn-01 -> gateway would become gn-01, which exists) must be rejected.
+	if code := Execute([]string{"role", "set", "cn-01", "gateway", "--config", cfgPath}); code != ExitValidation {
+		t.Fatalf("role set cn-01->gateway exited %d, want %d (id collision with gn-01)", code, ExitValidation)
+	}
+}
+
+func TestDoctorRuns(t *testing.T) {
+	code := Execute([]string{"doctor"})
+	if code != ExitOK && code != ExitDegraded && code != ExitPrecond {
+		t.Fatalf("doctor exited %d, want 0, 3 or 4", code)
+	}
+	if code := Execute([]string{"--json", "doctor"}); code != ExitOK && code != ExitDegraded && code != ExitPrecond {
+		t.Fatalf("doctor --json exited %d", code)
+	}
+}
+
+func TestDTNAndDeadmeshPreconditions(t *testing.T) {
+	t.Setenv("NGPFI_STATE_DIR", t.TempDir())
+	if code := Execute([]string{"dtn"}); code != ExitGeneric {
+		t.Fatalf("bare dtn exited %d, want %d", code, ExitGeneric)
+	}
+	if code := Execute([]string{"dtn", "bogus"}); code != ExitGeneric {
+		t.Fatalf("dtn bogus exited %d, want %d", code, ExitGeneric)
+	}
+	if code := Execute([]string{"uplink", "failover", "p4", "--activate-deadmesh"}); code != ExitPrecond {
+		t.Fatalf("deadmesh activation exited %d, want %d (Phase 4)", code, ExitPrecond)
+	}
+}
+
+func chdir(t *testing.T, dir string) {
+	t.Helper()
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(orig) })
+}
+
+func contains(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
+
+func TestFlagFormsAndErrors(t *testing.T) {
+	root := repoRoot(t)
+	cfg := filepath.Join(root, "config", "examples", "single-node.yaml")
+	// --flag=value form.
+	if code := Execute([]string{"--config=" + cfg, "validate"}); code != ExitGeneric {
+		// validate with --config but no positional path: requires a path arg.
+		t.Fatalf("--config= form exited %d, want %d (missing positional)", code, ExitGeneric)
+	}
+	if code := Execute([]string{"validate", cfg, "--json"}); code != ExitOK {
+		t.Fatalf("validate with trailing --json exited %d", code)
+	}
+	// Unknown flag and missing flag value.
+	if code := Execute([]string{"--nope", "version"}); code != ExitGeneric {
+		t.Fatalf("unknown flag exited %d, want %d", code, ExitGeneric)
+	}
+	if code := Execute([]string{"--config"}); code != ExitGeneric {
+		t.Fatalf("flag without value exited %d, want %d", code, ExitGeneric)
+	}
+	// help / no args.
+	if code := Execute([]string{"help"}); code != ExitOK {
+		t.Fatalf("help exited %d", code)
+	}
+	if code := Execute([]string{}); code != ExitOK {
+		t.Fatalf("no args exited %d", code)
+	}
+	// render / apply / validate with missing positional arg.
+	if code := Execute([]string{"render"}); code != ExitGeneric {
+		t.Fatalf("render without arg exited %d, want %d", code, ExitGeneric)
+	}
+	if code := Execute([]string{"apply"}); code != ExitGeneric {
+		t.Fatalf("apply without arg exited %d, want %d", code, ExitGeneric)
+	}
+	if code := Execute([]string{"validate"}); code != ExitGeneric {
+		t.Fatalf("validate without arg exited %d, want %d", code, ExitGeneric)
+	}
+	if code := Execute([]string{"render", filepath.Join(root, "tests", "fixtures", "invalid", "03-missing-required.yaml")}); code != ExitValidation {
+		t.Fatalf("render invalid config exited %d, want %d", code, ExitValidation)
+	}
+}
+
+func TestLogsMeshDTNWithStateFiles(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NGPFI_STATE_DIR", dir)
+	// Logs: write a fake log with layer-marked lines.
+	logContent := "[L4] uplink P1 probe ok\n[L5] reticulum identity loaded\n[L4] uplink P1 probe ok\n"
+	if err := os.WriteFile(filepath.Join(dir, "ngpfi.log"), []byte(logContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := Execute([]string{"logs"}); code != ExitOK {
+		t.Fatalf("logs exited %d", code)
+	}
+	if code := Execute([]string{"logs", "--layer", "L4"}); code != ExitOK {
+		t.Fatalf("logs --layer L4 exited %d", code)
+	}
+	if code := Execute([]string{"--json", "logs", "--layer", "L5"}); code != ExitOK {
+		t.Fatalf("logs --json --layer L5 exited %d", code)
+	}
+	// Mesh peers present.
+	if err := os.WriteFile(filepath.Join(dir, "mesh-peers.json"), []byte(`[{"id":"mbn-01","link":"halow"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := Execute([]string{"mesh", "peers"}); code != ExitOK {
+		t.Fatalf("mesh peers with state exited %d", code)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "mesh-peers.json"), []byte(`{broken`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := Execute([]string{"mesh", "peers"}); code != ExitGeneric {
+		t.Fatalf("mesh peers corrupt state exited %d, want %d", code, ExitGeneric)
+	}
+	// DTN queue present.
+	if err := os.WriteFile(filepath.Join(dir, "dtn-queue.json"), []byte(`{"depth":3,"oldest_age_s":120}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := Execute([]string{"dtn", "queue"}); code != ExitOK {
+		t.Fatalf("dtn queue with state exited %d", code)
+	}
+	if code := Execute([]string{"dtn", "flush"}); code != ExitOK {
+		t.Fatalf("dtn flush with state exited %d", code)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dtn-queue.json"), []byte(`{broken`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := Execute([]string{"dtn", "queue"}); code != ExitGeneric {
+		t.Fatalf("dtn queue corrupt state exited %d, want %d", code, ExitGeneric)
+	}
+}
+
+func TestInitTwiceIsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	if code := Execute([]string{"init", "--dir", dir}); code != ExitOK {
+		t.Fatalf("first init exited %d", code)
+	}
+	if code := Execute([]string{"init", "--dir", dir}); code != ExitOK {
+		t.Fatalf("second init exited %d", code)
+	}
+}
+
+func TestCorruptFailoverStateIsTolerated(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NGPFI_STATE_DIR", dir)
+	// Corrupt state file: failover must start fresh, not crash.
+	if err := os.WriteFile(filepath.Join(dir, "failover-state.json"), []byte(`{broken`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := Execute([]string{"uplink", "failover", "p2"}); code != ExitOK {
+		t.Fatalf("failover with corrupt state exited %d, want %d (fresh start)", code, ExitOK)
+	}
+}

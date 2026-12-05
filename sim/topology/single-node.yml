@@ -1,0 +1,33 @@
+# NGP-FI sim topology: single-node (collapsed mode)
+# Phase 0: validates as YAML; containers run the real ngpfi binary.
+# Full E2E wiring (emulated radios, fault injector) lands in Phase 1.
+services:
+  gn-01:
+    build:
+      context: ../..
+      dockerfile: sim/topology/Dockerfile
+    container_name: ngpfi-gn-01
+    command: ["doctor"]
+    environment:
+      - NGPFI_STATE_DIR=/var/lib/ngpfi
+    networks:
+      mesh:
+        ipv4_address: 10.20.0.1
+  en-01:
+    build:
+      context: ../..
+      dockerfile: sim/topology/Dockerfile
+    container_name: ngpfi-en-01
+    command: ["doctor"]
+    depends_on:
+      - gn-01
+    networks:
+      mesh:
+        ipv4_address: 10.20.10.1
+
+networks:
+  mesh:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.20.0.0/16

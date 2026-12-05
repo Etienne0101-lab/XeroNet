@@ -1,0 +1,60 @@
+# NGP-FI sim topology: three-node mesh (Phase 1 mesh core)
+# Gateway + 2 mesh backbone nodes + 1 edge node, over emulated HaLow links.
+# Phase 0: validates as YAML. BATMAN-adv wiring lands in Phase 3.
+services:
+  gn-01:
+    build:
+      context: ../..
+      dockerfile: sim/topology/Dockerfile
+    container_name: ngpfi-gn-01
+    command: ["doctor"]
+    networks:
+      mesh:
+        ipv4_address: 10.20.0.1
+  mbn-01:
+    build:
+      context: ../..
+      dockerfile: sim/topology/Dockerfile
+    container_name: ngpfi-mbn-01
+    command: ["doctor"]
+    networks:
+      mesh:
+        ipv4_address: 10.20.0.2
+  mbn-02:
+    build:
+      context: ../..
+      dockerfile: sim/topology/Dockerfile
+    container_name: ngpfi-mbn-02
+    command: ["doctor"]
+    networks:
+      mesh:
+        ipv4_address: 10.20.0.3
+  en-01:
+    build:
+      context: ../..
+      dockerfile: sim/topology/Dockerfile
+    container_name: ngpfi-en-01
+    command: ["doctor"]
+    depends_on:
+      - mbn-01
+    networks:
+      mesh:
+        ipv4_address: 10.20.10.1
+  fault-injector:
+    image: python:3.12-slim
+    container_name: ngpfi-fault-injector
+    command: ["python3", "/sim/fault-injector.py", "--port", "8901"]
+    volumes:
+      - ../uplink-fault-injector:/sim:ro
+    ports:
+      - "8901:8901"
+    networks:
+      mesh:
+        ipv4_address: 10.20.99.10
+
+networks:
+  mesh:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.20.0.0/16

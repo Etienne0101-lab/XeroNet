@@ -1,0 +1,31 @@
+# NGP-FI — Edge Node profile (collapsed-mode single node)
+# Role: edge (en-*). Validated by `ngpfi validate`. See config/schema/ngpfi.schema.json.
+version: 1
+network:
+  mesh_subnet: 10.20.0.0/16
+  client_pool: 10.20.10.0/24
+  service_subnet: 10.20.20.0/24
+  mgmt_subnet: 10.20.99.0/24
+  dns:
+    local_domain: mesh.local
+    upstream: [system]
+nodes:
+  - id: en-01
+    role: edge
+    hardware: android-arm64
+    rootable: true
+    radios: [wifi]
+    services: [homedroid, podroid]
+uplink:
+  failover: strict-priority
+  probe_interval_s: 30
+  down_threshold: 3
+  up_threshold: 5
+  dtn_on_p4: true
+security:
+  reticulum: {enabled: true, identity_path: /var/lib/ngpfi/reticulum}
+  firewall_default: deny
+  wireguard_overlay: tailscale
+power:
+  mode: acca
+  acca: {pause_pct: 75, resume_pct: 70}

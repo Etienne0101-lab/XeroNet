@@ -1,0 +1,9 @@
+# NGP-FI .gitignore
+bin/
+dist/
+out/
+*.log
+*.muse-github-snapshot-sync.json
+*.muse-github-snapshot-sync.json.tmp-*
+.DS_Store
+ngpfi-config/

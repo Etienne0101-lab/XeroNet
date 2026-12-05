@@ -1,0 +1,40 @@
+# NGP-FI sim topology: gateway HA pair (Phase 5 target)
+# Two gateways + VRRP/keepalived standby promotion (Phase 5).
+# Phase 0: validates as YAML.
+services:
+  gn-01:
+    build:
+      context: ../..
+      dockerfile: sim/topology/Dockerfile
+    container_name: ngpfi-gn-01
+    command: ["doctor"]
+    networks:
+      mesh:
+        ipv4_address: 10.20.0.1
+  gn-02:
+    build:
+      context: ../..
+      dockerfile: sim/topology/Dockerfile
+    container_name: ngpfi-gn-02
+    command: ["doctor"]
+    networks:
+      mesh:
+        ipv4_address: 10.20.0.4
+  en-01:
+    build:
+      context: ../..
+      dockerfile: sim/topology/Dockerfile
+    container_name: ngpfi-en-01
+    command: ["doctor"]
+    depends_on:
+      - gn-01
+    networks:
+      mesh:
+        ipv4_address: 10.20.10.1
+
+networks:
+  mesh:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.20.0.0/16

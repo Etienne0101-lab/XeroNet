@@ -1,0 +1,28 @@
+# NGP-FI — Mesh Backbone Node profile
+# Role: mesh_backbone (mbn-*). HaLow/BATMAN-adv relay + LoRa relay.
+version: 1
+network:
+  mesh_subnet: 10.20.0.0/16
+  client_pool: 10.20.10.0/24
+  service_subnet: 10.20.20.0/24
+  mgmt_subnet: 10.20.99.0/24
+  dns:
+    local_domain: mesh.local
+    upstream: [system]
+nodes:
+  - id: mbn-01
+    role: mesh_backbone
+    hardware: rpi5
+    radios: [halow, lora]
+uplink:
+  failover: strict-priority
+  probe_interval_s: 30
+  down_threshold: 3
+  up_threshold: 5
+  dtn_on_p4: true
+security:
+  reticulum: {enabled: true, identity_path: /var/lib/ngpfi/reticulum}
+  firewall_default: deny
+  wireguard_overlay: tailscale
+power:
+  mode: none
