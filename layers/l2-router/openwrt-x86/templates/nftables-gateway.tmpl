@@ -1,0 +1,28 @@
+# Default-deny firewall (§7.3). Inbound unsolicited traffic is dropped;
+# only established/related traffic and explicit port forwards pass.
+# Template: layers/l2-router/openwrt-x86/templates/nftables-gateway.tmpl
+# DNS (53) is open from the mesh and LAN so the gateway resolver can serve
+# split DNS (§6.5); SSH only on the mgmt interface.
+table inet ngpfi {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    iif "lo" accept
+    ct state established,related accept
+    iifname "{{MESH}}" udp dport 53 accept
+    iifname "{{MESH}}" tcp dport 53 accept
+    iifname "{{LAN}}" udp dport 53 accept
+    iifname "{{LAN}}" tcp dport 53 accept
+    iifname "{{MGMT}}" tcp dport 22 accept # mgmt SSH only
+    log prefix "ngpfi-drop: " drop
+  }
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+    ct state established,related accept
+    iifname "{{MESH}}" oifname "{{WAN}}" accept
+    iifname "{{LAN}}" oifname "{{WAN}}" accept
+{{WLAN_FORWARD}}  }
+  chain postrouting {
+    type nat hook postrouting priority 100; policy accept;
+    oifname "{{WAN}}" masquerade
+{{WLAN_MASQ}}  }
+}

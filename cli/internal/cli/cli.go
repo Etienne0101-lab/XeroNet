@@ -15,6 +15,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"ngpfi/cli/internal/apply"
 	"ngpfi/cli/internal/config"
 	"ngpfi/cli/internal/doctor"
 	"ngpfi/cli/internal/failover"
@@ -39,10 +40,13 @@ type options struct {
 	StateDir  string
 	OutDir    string
 	Dir       string
+	Root      string
+	Plan      bool
+	DryRun    bool
 	Sticky    bool
 	Layer     string
 	Follow    bool
-	Target    string
+	Target    string // render target: openwrt | opnsense
 	Daemon    bool
 	ActivateD bool // --activate-deadmesh (internal, used by the deadmesh unit)
 }
@@ -116,6 +120,16 @@ func parseArgs(args []string) (options, []string, error) {
 			opts.JSON = true
 		case a == "--sticky":
 			opts.Sticky = true
+		case a == "--plan":
+			opts.Plan = true
+		case a == "--dry-run":
+			opts.DryRun = true
+		case a == "--root" || strings.HasPrefix(a, "--root="):
+			v, err := takeValue("--root")
+			if err != nil {
+				return opts, nil, err
+			}
+			opts.Root = v
 		case a == "-f" || a == "--follow":
 			opts.Follow = true
 		case a == "--daemon":
@@ -176,7 +190,11 @@ Commands:
   init                      scaffold config dir + validate schema
   validate <config>         schema + semantic validation
   render <config>           emit per-node artifacts to ./out/<node-id>/ (or --out)
-  apply <config>            apply rendered artifacts locally (idempotent)
+                            [--target openwrt|opnsense]
+  apply <config>            apply rendered artifacts to their real destinations
+                            [--root <dir>] [--plan] [--dry-run]
+                            [--dir <staging-dir>] (Phase 0 staging layout)
+                            [--target openwrt|opnsense]
   role set <node-id> <role> change a node's role in the config
   health                    aggregate node + uplink health
   uplink status             per-tier state, active path, latency
@@ -305,18 +323,28 @@ func cmdRender(opts options, rest []string) int {
 		}
 		return failJSON(opts, ExitGeneric, err.Error())
 	}
+	target, err := render.ParseTarget(opts.Target)
+	if err != nil {
+		return failJSON(opts, ExitGeneric, err.Error())
+	}
 	out := opts.OutDir
 	if out == "" {
 		out = "./out"
 	}
-	written, err := render.Render(cfg, out)
+	written, err := render.RenderWithTarget(cfg, out, target)
 	if err != nil {
 		return failJSON(opts, ExitGeneric, err.Error())
 	}
-	return emit(opts, ExitOK, "ok", map[string]interface{}{"out": out, "files": written},
-		fmt.Sprintf("rendered %d file(s) to %s", len(written), out))
+	return emit(opts, ExitOK, "ok", map[string]interface{}{"out": out, "target": string(target), "files": written},
+		fmt.Sprintf("rendered %d file(s) to %s (target %s)", len(written), out, target))
 }
 
+// cmdApply writes rendered artifacts to their real destinations (ADR-007).
+// --root <dir> selects the filesystem root ("/" = the live system;
+// a sandbox dir for testing). --dir keeps the Phase 0 staging layout
+// (<dir>/<node-id>/<artifact>) and is mutually exclusive with --root.
+// --plan / --dry-run print the plan (with diffs) and write nothing.
+// Without --root/--dir, the root is "/" and root privileges are required.
 func cmdApply(opts options, rest []string) int {
 	if len(rest) < 1 {
 		return failJSON(opts, ExitGeneric, "apply requires a config path")
@@ -328,23 +356,57 @@ func cmdApply(opts options, rest []string) int {
 		}
 		return failJSON(opts, ExitGeneric, err.Error())
 	}
-	target := opts.Dir
-	if target == "" {
-		target = filepath.Join(stateDir(opts), "applied")
+	target, err := render.ParseTarget(opts.Target)
+	if err != nil {
+		return failJSON(opts, ExitGeneric, err.Error())
 	}
+	if opts.Dir != "" && opts.Root != "" {
+		return failJSON(opts, ExitGeneric, "--dir and --root are mutually exclusive")
+	}
+	if opts.Dir != "" {
+		return cmdApplyStaging(opts, cfg, target)
+	}
+	root := opts.Root
+	if root == "" {
+		root = "/"
+	}
+	if root == "/" && os.Geteuid() != 0 {
+		return failJSON(opts, ExitPrecond, "apply to real system paths requires root; use --root <sandbox> for testing or run with sudo")
+	}
+	plan, renderDir, err := apply.Build(cfg, root, target)
+	if err != nil {
+		return failJSON(opts, ExitGeneric, err.Error())
+	}
+	defer os.RemoveAll(renderDir)
+	changed, unchanged := plan.Counts()
+	if opts.Plan || opts.DryRun {
+		return emitPlan(opts, plan, changed, unchanged, true)
+	}
+	changed, unchanged, err = plan.Apply(renderDir)
+	if err != nil {
+		return failJSON(opts, ExitGeneric, err.Error())
+	}
+	return emit(opts, ExitOK, "ok", planData(plan, changed, unchanged),
+		fmt.Sprintf("applied to %s: %d changed, %d unchanged (idempotent)", root, changed, unchanged))
+}
+
+// cmdApplyStaging is the Phase 0 apply behaviour: artifacts land in
+// <dir>/<node-id>/<artifact>. Kept for tests and offline staging.
+func cmdApplyStaging(opts options, cfg *config.Config, target render.RenderTarget) int {
+	targetDir := opts.Dir
 	tmp, err := os.MkdirTemp("", "ngpfi-render-*")
 	if err != nil {
 		return failJSON(opts, ExitGeneric, err.Error())
 	}
 	defer os.RemoveAll(tmp)
-	written, err := render.Render(cfg, tmp)
+	written, err := render.RenderWithTarget(cfg, tmp, target)
 	if err != nil {
 		return failJSON(opts, ExitGeneric, err.Error())
 	}
 	changed, unchanged := 0, 0
 	for _, rel := range written {
 		src := filepath.Join(tmp, rel)
-		dst := filepath.Join(target, rel)
+		dst := filepath.Join(targetDir, rel)
 		data, err := os.ReadFile(src)
 		if err != nil {
 			return failJSON(opts, ExitGeneric, err.Error())
@@ -361,8 +423,41 @@ func cmdApply(opts options, rest []string) int {
 		}
 		changed++
 	}
-	return emit(opts, ExitOK, "ok", map[string]interface{}{"target": target, "changed": changed, "unchanged": unchanged},
-		fmt.Sprintf("applied to %s: %d changed, %d unchanged (idempotent)", target, changed, unchanged))
+	return emit(opts, ExitOK, "ok", map[string]interface{}{"target": targetDir, "changed": changed, "unchanged": unchanged},
+		fmt.Sprintf("applied to %s: %d changed, %d unchanged (idempotent)", targetDir, changed, unchanged))
+}
+
+// emitPlan renders a plan (with per-file diffs) to stdout / --json.
+func emitPlan(opts options, plan *apply.Plan, changed, unchanged int, dry bool) int {
+	verb := "plan"
+	if dry {
+		verb = "dry-run"
+	}
+	if opts.JSON {
+		return emit(opts, ExitOK, "ok", planData(plan, changed, unchanged),
+			fmt.Sprintf("%s: %d would change, %d unchanged (no writes)", verb, changed, unchanged))
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "apply %s (root %s): %d would change, %d unchanged — no writes made\n", verb, plan.Root, changed, unchanged)
+	for _, f := range plan.Files {
+		fmt.Fprintf(&b, "  [%s] %s -> %s\n", f.Status, f.Artifact, f.Dest)
+		if f.Diff != "" {
+			b.WriteString(f.Diff)
+		}
+	}
+	fmt.Print(b.String())
+	return ExitOK
+}
+
+func planData(plan *apply.Plan, changed, unchanged int) map[string]interface{} {
+	files := make([]map[string]interface{}, 0, len(plan.Files))
+	for _, f := range plan.Files {
+		files = append(files, map[string]interface{}{
+			"node": f.Node, "artifact": f.Artifact, "destination": f.Dest,
+			"status": string(f.Status), "diff": f.Diff,
+		})
+	}
+	return map[string]interface{}{"root": plan.Root, "changed": changed, "unchanged": unchanged, "files": files}
 }
 
 func cmdRole(opts options, rest []string) int {
@@ -652,7 +747,7 @@ func cmdServices(opts options, rest []string) int {
 		if len(rest) < 2 {
 			return failJSON(opts, ExitGeneric, fmt.Sprintf("usage: ngpfi services %s <name>", rest[0]))
 		}
-		return failJSON(opts, ExitPrecond, fmt.Sprintf("service plane control lands in Phase 1 (Homedroid/Podroid installers); cannot %s %q yet", rest[0], rest[1]))
+		return failJSON(opts, ExitPrecond, fmt.Sprintf("service %q control needs the node runtime (docker for homedroid/podroid, proot-distro for termux) on the edge node; service plane files are installed by installers/install-edge.sh — see docs/deployment-guide.md", rest[1]))
 	default:
 		return failJSON(opts, ExitGeneric, fmt.Sprintf("unknown services subcommand %q", rest[0]))
 	}

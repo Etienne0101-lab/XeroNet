@@ -7,3 +7,4 @@ out/
 *.muse-github-snapshot-sync.json.tmp-*
 .DS_Store
 ngpfi-config/
+__pycache__/

@@ -1,0 +1,16 @@
+# split-dns.conf — dnsmasq drop-in (§6.5, Phase 1).
+# Template: layers/l2-router/virtualap/templates/split-dns.conf.tmpl
+# Install to /etc/dnsmasq.d/ on the edge node (and the gateway). This file
+# is interface-free and DHCP-free on purpose: it is the piece the e2e test
+# runs standalone against a dead upstream.
+#
+# Semantics: *.{{LOCAL_DOMAIN}} is answered from the service plane
+# ({{SERVICE_SUBNET}}) and resolves even when EVERY uplink is down. All other
+# names go to the configured upstream. When an explicit upstream is set,
+# `no-resolv` keeps dnsmasq from falling back to /etc/resolv.conf — that
+# fallback would silently defeat the all-uplinks-down isolation.
+local=/{{LOCAL_DOMAIN}}/
+domain={{LOCAL_DOMAIN}}
+address=/{{LOCAL_DOMAIN}}/{{SERVICE_PLANE_IP}}
+{{SERVICE_ADDRESSES}}server=/{{LOCAL_DOMAIN}}/{{SERVICE_PLANE_IP}}
+{{UPSTREAM_DIRECTIVES}}{{UPSTREAM_SERVERS}}

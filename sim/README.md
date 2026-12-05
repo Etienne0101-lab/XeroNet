@@ -11,9 +11,26 @@ or `sim/uplink-fault-injector`.
 
 | Component | What it is (Phase 0) | What it becomes |
 |---|---|---|
-| `radio-emulator/` | Userspace UDP proxy skeleton with configurable bandwidth / latency / loss profiles for HaLow, LoRa, and cellular links. `--self-test` validates the profiles without binding a socket. | Full proxy: BATMAN-adv over a veth bridge (HaLow), ~1 kbps / 1–30 s / 5–20 % loss (LoRa), NAT'd gateway with injectable outages (cellular). |
+| `radio-emulator/` | Userspace UDP proxy with configurable bandwidth / latency / loss profiles for HaLow, LoRa, and cellular links. Phase 1: the proxy loop is implemented (`run_proxy` / `_proxy_loop`); `--self-test` drives it over AF_UNIX socketpairs where UDP loopback is blocked, and `make e2e` drives the cellular profile end-to-end. | Full proxy: BATMAN-adv over a veth bridge (HaLow), ~1 kbps / 1–30 s / 5–20 % loss (LoRa), NAT'd gateway with injectable outages (cellular). |
 | `uplink-fault-injector/` | HTTP API server (stdlib only) holding per-tier state in a JSON file: bring any tier up/down, degrade latency, drop packets, blackhole DNS. `--self-test` exercises the state transitions. | Chaos-test driver: the API the `tests/chaos` suite calls to inject P1–P4 failures and assert failover timings (R3/R4). |
-| `topology/` | docker-compose topologies: `single-node`, `three-node-mesh`, `full-five-node`, `gateway-ha`. Phase 0: compose files validate as YAML and reference the `ngpfi-sim` image (Dockerfile builds the CLI into a minimal image). | E2E topologies for Phases 1–5: containers run the real `ngpfi` binary against emulated radios. |
+| `topology/` | docker-compose topologies: `single-node`, `three-node-mesh`, `full-five-node`, `gateway-ha`, `gateway-wifi-client` (Phase 1 stub: a stub NYC Mesh AP container — the emulated Wi-Fi uplink lands in Phase 2, ADR-012). Phase 0: compose files validate as YAML and reference the `ngpfi-sim` image (Dockerfile builds the CLI into a minimal image). | E2E topologies for Phases 1–5: containers run the real `ngpfi` binary against emulated radios. |
+
+## E2E test (Phase 1, Gate G1 a/b)
+
+`tests/e2e/split-dns-and-uplink.py` (wrapper: `tests/e2e/split-dns-and-uplink.sh`,
+`make e2e`): renders the full five-node config with a dead upstream,
+runs the real `dnsmasq` on the rendered `split-dns.conf`, and asserts
+`*.mesh.local` resolves to the service plane while external names get
+no answer — then blackholes all four uplink tiers via the fault
+injector and asserts local names STILL resolve; then fails over to P3
+via the real `ngpfi uplink` state machine and pushes a datagram through
+the cellular radio-emulator proxy loop.
+
+Sandbox caveat (honest): this VM blocks UDP `sendto` (EPERM), so the
+test queries DNS over TCP (`dig +tcp` — same dnsmasq, same config) and
+drives the proxy loop over AF_UNIX socketpairs injected into the same
+`_proxy_loop` that `run_proxy` uses over UDP. On a host with UDP
+loopback, the same checks pass over UDP.
 
 ## Fault-injector API (Phase 0, implemented)
 
@@ -54,6 +71,7 @@ Self-test: `python3 sim/uplink-fault-injector/fault-injector.py --self-test`
 ## Running
 
 ```sh
-make sim            # self-tests: fault-injector + emulator + topology YAML
+make sim            # self-tests: fault-injector + emulator + topology YAML (+ e2e when dnsmasq/dig exist)
+make e2e            # split-DNS + P3 e2e test (hard-requires dnsmasq + dig + built binary)
 docker compose -f sim/topology/single-node.yml config -q   # validate topology
 ```

@@ -10,12 +10,13 @@ deadmesh-over-LoRa and DTN async resilience — into one deployable system.
 Nothing here reimplements Reticulum, BATMAN-adv, Meshtastic, or DTN; NGP-FI
 integrates the real implementations behind a declarative config.
 
-> **Status: Phase 0 — foundation.** The CLI, config schema + validator,
-> deterministic renderer, `doctor` preflight, failover state machine, and
-> simulation skeleton exist and are tested. Gateway/edge installers, live
-> failover daemon, mesh/overlay installers, DTN service, and the controller
-> plane land in Phases 1–5 behind their acceptance gates. See `CHANGELOG.md`
-> and `DECISIONS.md`.
+> **Status: Phase 1 — gateway + edge.** The CLI, config schema +
+> validator, deterministic renderer, `doctor` preflight, failover state
+> machine, gateway/edge installers, L2 generators, L3 service plane,
+> split DNS, and `ngpfi apply` to real destinations exist and are
+> tested. Live failover daemon, mesh/overlay installers, DTN service,
+> and the controller plane land in Phases 2–5 behind their acceptance
+> gates. See `CHANGELOG.md` and `DECISIONS.md`.
 
 ## 60-second quickstart
 
@@ -83,11 +84,16 @@ One YAML file provisions the whole deployment. Schema:
 `power.mode: acca` with no rootable node, a `depin` uplink with no DePIN
 adapter config, `resale: true` without `legal.authorization_ref`).
 
-## Installers (Phase 1)
+## Installers (Phase 1 — built)
 
-`installers/install-{gateway,edge,mbn,controller}.sh` — idempotent,
-`--dry-run` supported. Phase 0: preflight + directory setup only; the
-full provisioning steps land with their phases.
+`installers/install-{gateway,edge}.sh` — full provisioning, idempotent,
+`--dry-run` and `--root <dir>` (sandbox) supported. `install-mbn.sh`
+and `install-controller.sh` are still Phase 0 preflight stubs (Phases
+3/5). Gateway: OpenWrt image verify + UCI bundle + policy routing +
+nftables (installed, not loaded) + split DNS + placeholder units +
+optional Wi-Fi client interface. Edge: VirtualAP + Termux profile +
+Homedroid/Podroid/Termux service plane. See
+`docs/deployment-guide.md`.
 
 ## Simulation (no radios in CI)
 

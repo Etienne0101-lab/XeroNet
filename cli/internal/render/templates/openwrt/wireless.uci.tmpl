@@ -1,0 +1,21 @@
+# OpenWrt wireless config — Wi-Fi client (sta) interface (Phase 1).
+# Template: layers/l2-router/openwrt-x86/templates/wireless.uci.tmpl
+# Rendered by `ngpfi render` ONLY when the gateway config declares a
+# `wlan` interface. The client interface is DISABLED by default: it stays
+# down until the Phase 2 optimizer attaches it to a network (ADR-012).
+# No SSID or key is rendered here — credentials live in the operator's
+# secret file, never in config or artifacts (§7.3).
+config wifi-device 'radio0'
+	option type 'mac80211'
+	option channel '6'
+	option band '2g'
+	option disabled '0'
+
+config wifi-iface 'wificlient'
+	option device 'radio0'
+	option mode 'sta'
+	option network 'wlan'
+	option ssid '<see /var/lib/ngpfi/secrets/wifi-client.ssid>'
+	option encryption 'psk2'
+	option key '<see /var/lib/ngpfi/secrets/wifi-client.psk>'
+	option disabled '1'

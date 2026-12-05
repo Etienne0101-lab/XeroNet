@@ -1,0 +1,82 @@
+<?xml version="1.0"?>
+<!--
+  OPNsense config.xml — alternate gateway target (ADR-003, Phase 1).
+  Template: layers/l2-router/opnsense/templates/config.xml.tmpl
+  Rendered by ngpfi render (target opnsense). Import via the OPNsense
+  web UI (System > Configuration > Restore) or `configctl`. This template
+  is a minimal, valid-shaped config: interfaces, default-deny WAN filter,
+  and the dnsmasq domain override that implements split DNS (§6.5).
+  No credentials are rendered here.
+-->
+<opnsense>
+  <interfaces>
+    <wan>
+      <if>{{WAN}}</if>
+      <descr>WAN</descr>
+      <ipaddr>dhcp</ipaddr>
+    </wan>
+    <lan>
+      <if>{{LAN}}</if>
+      <descr>LAN</descr>
+      <ipaddr>{{LAN_IP}}</ipaddr>
+      <subnet>{{LAN_PREFIX}}</subnet>
+    </lan>
+    <mesh>
+      <if>{{MESH}}</if>
+      <descr>MESH</descr>
+      <ipaddr>{{MESH_IP}}</ipaddr>
+      <subnet>{{MESH_PREFIX}}</subnet>
+    </mesh>
+    <mgmt>
+      <if>{{MGMT}}</if>
+      <descr>MGMT</descr>
+      <ipaddr>{{MGMT_IP}}</ipaddr>
+      <subnet>{{MGMT_PREFIX}}</subnet>
+    </mgmt>
+  </interfaces>
+  <filter>
+    <!-- Default-deny inbound on WAN (§7.3): only established/related. -->
+    <rule>
+      <descr>ngpfi: allow established/related inbound</descr>
+      <interface>wan</interface>
+      <type>pass</type>
+      <statetype>keep state</statetype>
+      <direction>in</direction>
+    </rule>
+    <rule>
+      <descr>ngpfi: block all other inbound on WAN</descr>
+      <interface>wan</interface>
+      <type>block</type>
+      <direction>in</direction>
+    </rule>
+    <!-- Split DNS: mesh and LAN clients may query the gateway resolver. -->
+    <rule>
+      <descr>ngpfi: allow DNS from mesh</descr>
+      <interface>mesh</interface>
+      <type>pass</type>
+      <protocol>udp/tcp</protocol>
+      <destination><port>53</port></destination>
+    </rule>
+    <rule>
+      <descr>ngpfi: allow DNS from LAN</descr>
+      <interface>lan</interface>
+      <type>pass</type>
+      <protocol>udp/tcp</protocol>
+      <destination><port>53</port></destination>
+    </rule>
+  </filter>
+  <dnsmasq>
+    <enable>1</enable>
+    <!-- Split DNS (§6.5): *.{{LOCAL_DOMAIN}} -> service plane. -->
+    <domainoverrides>
+      <domain>{{LOCAL_DOMAIN}}</domain>
+      <ip>{{SERVICE_PLANE_IP}}</ip>
+    </domainoverrides>
+  </dnsmasq>
+  <sysctl>
+    <item>
+      <tunable>net.inet.ip.forwarding</tunable>
+      <value>1</value>
+    </item>
+  </sysctl>
+</opnsense>

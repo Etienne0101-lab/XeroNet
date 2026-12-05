@@ -1,0 +1,11 @@
+# hostapd.conf — VirtualAP (rooted Android edge node, Phase 1).
+# Template: layers/l2-router/virtualap/templates/hostapd.conf.tmpl
+# Rendered by `ngpfi render` (cli/internal/render). The WPA passphrase is
+# NEVER rendered here; it lives in the node secret file.
+interface=wlan0
+driver=nl80211
+ssid=NGP-FI-{{NODE_ID}}
+hw_mode=g
+channel=6
+wpa=2
+# wpa_passphrase=<see /var/lib/ngpfi/secrets/wifi.passphrase>

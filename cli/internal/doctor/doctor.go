@@ -192,6 +192,25 @@ func Run(identityPath string) Report {
 	add("security.firewall", Warn, "no nft/iptables binary found; default-deny firewall cannot be verified on this host")
 firewallDone:
 
+	// --- Phase 1: split DNS + installed rulesets + service-plane runtime ---
+	if _, err := os.Stat("/etc/dnsmasq.d/ngpfi-split-dns.conf"); err == nil {
+		add("dns.split", Pass, "split DNS drop-in installed (/etc/dnsmasq.d/ngpfi-split-dns.conf)")
+	} else {
+		add("dns.split", Info, "split DNS not installed on this host (install with install-gateway.sh / install-edge.sh)")
+	}
+	if _, err := os.Stat("/etc/nftables.d/ngpfi.nft"); err == nil {
+		add("firewall.ruleset", Pass, "gateway nftables ruleset installed (/etc/nftables.d/ngpfi.nft)")
+	} else if _, err := os.Stat("/etc/nftables.d/ngpfi-edge.nft"); err == nil {
+		add("firewall.ruleset", Pass, "edge nftables ruleset installed (/etc/nftables.d/ngpfi-edge.nft)")
+	} else {
+		add("firewall.ruleset", Info, "no NGP-FI nftables ruleset installed on this host")
+	}
+	if _, err := os.Stat("/usr/bin/docker"); err == nil {
+		add("services.docker", Pass, "docker present (Homedroid/Podroid runtime)")
+	} else {
+		add("services.docker", Info, "docker not present; Homedroid/Podroid containers need it on the edge node")
+	}
+
 	// --- Default credentials (checkable surface in Phase 0) ---
 	if found := scanDefaultPasswords(); found != "" {
 		add("security.default-credentials", Fail, "default credential marker found: %s", found)

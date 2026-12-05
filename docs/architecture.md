@@ -1,8 +1,10 @@
 # Architecture — NGP-FI
 
-> **Status: Phase 0 scope stub.** This document states the architecture as
-> specified in NGP-FI-WP-001 v1.0. Layer content lands with the phase that
-> builds it; nothing here claims an unbuilt component works.
+> **Status: Phase 1.** L2 generators, L3 service plane, split DNS, and
+> `ngpfi apply` against real destinations are built (below). The
+> failover daemon (Phase 2), mesh/overlay (Phase 3), DTN/deadmesh
+> daemons (Phase 4), and controller plane (Phase 5) are not built yet;
+> nothing here claims they work.
 
 ## Layer model (binding, §3)
 
@@ -79,12 +81,81 @@ EDGE NODE — VirtualAP/OpenWrt
 | Service plane | 10.20.20.0/24 | Homedroid/Podroid |
 | Gateway mgmt | 10.20.99.0/24 | MGMT VLAN |
 
+## Phase 1 — what was built
+
+### L2 router generators
+
+Artifact bodies live as templates under `layers/` and are embedded by
+`ngpfi render` (ADR-009: the `layers/` file is canonical;
+`cli/internal/render/templates/` is a byte-identical mirror, pinned by
+test). Substitution is plain `{{PLACEHOLDER}}` replacement — no
+template engine — so nftables/UCI braces pass through untouched.
+
+- Gateway, OpenWrt (default): `openwrt-uci/network` (wan/lan/mesh/mgmt
+  + optional `wlan`), `uci-defaults/50-ngpfi` (first-boot import),
+  `openwrt-image/README` (Image Builder recipe),
+  `nftables.rules` (default-deny; DNS open from mesh/LAN for split
+  DNS), `policy-routing.conf` (marks 0x1–0x4 → tables depin/tvws/cell/
+  lora; default P1 health-checked).
+- Gateway, OPNsense (`render --target opnsense`): `opnsense/config.xml`
+  (interfaces, default-deny WAN filter, dnsmasq domain override for
+  split DNS; well-formed XML, asserted by test).
+- Edge, VirtualAP: `hostapd.conf`, `dnsmasq.conf`, `split-dns.conf`,
+  `nftables.rules`, `virtualap.profile` (see
+  `layers/l2-router/virtualap/generate.sh` for a standalone entrypoint).
+- Gateway Wi-Fi client (optional): when the gateway config declares an
+  `interfaces.wlan` entry, render adds `openwrt-uci/wireless` (sta
+  client, `disabled '1'`), `wpa_supplicant-wlan.conf`, the `wlan` UCI
+  block, and nftables forward/masquerade via the wlan interface. No
+  SSID or key is ever rendered. The interface stays down until the
+  Phase 2 optimizer attaches it (ADR-012).
+
+### L3 service plane
+
+Fixed app table on the service plane (10.20.20.0/24), one static IP
+per app so split DNS can address it by name:
+
+| Service | Apps (IP) |
+|---|---|
+| Homedroid | Jellyfin .11, Immich .12, Syncthing .13 |
+| Podroid | AdGuard .21, Uptime Kuma .22, Vaultwarden .23 |
+| Termux | proot Debian .31 |
+
+`ngpfi render` emits a per-service compose file / proot profile
+(`services/<svc>/...`) plus a combined `docker-compose.yml`.
+`.1` is the service-plane resolver/gateway. Images are upstream
+defaults; pin digests before a production rollout.
+
+### Split DNS (§6.5)
+
+One deployment-wide `split-dns.conf` (dnsmasq drop-in, identical bytes
+on gateway and edge — shared header, ADR-007): `local=/mesh.local/`,
+per-app `address=` lines, wildcard `address=/mesh.local/<plane .1>`,
+`server=/mesh.local/<plane .1>`. Explicit upstreams are honoured
+verbatim and pinned with `no-resolv` + `strict-order`; upstream
+`system` means `/etc/resolv.conf`. Local names resolve with every
+uplink down — proven by `tests/e2e/split-dns-and-uplink.py`.
+
+### Apply — real destinations (ADR-007)
+
+`ngpfi apply` maps each artifact to its real path
+(`etc/nftables.d/ngpfi.nft`, `etc/dnsmasq.d/ngpfi-split-dns.conf`,
+`etc/ngpfi/uci/network`, `etc/systemd/system/*.service`,
+`var/lib/ngpfi/services/...`, …) under `--root` (`/` = live system).
+`--plan` / `--dry-run` preview with unified diffs and write nothing.
+Apply is idempotent; a destination collision (two artifacts, one path,
+different bytes) fails loudly — `apply --root` supports one gateway
+and one edge node per root.
+
 ## Phase map
 
-- Phase 0 (this): CLI, schema + validator, deterministic renderer,
+- Phase 0 (done): CLI, schema + validator, deterministic renderer,
   `doctor`, failover state machine, sim skeleton, CI.
-- Phase 1: gateway + edge installers, L2 generators, service plane, split DNS.
-- Phase 2: failover daemon, health probes, `ngpfi uplink *` live paths.
+- Phase 1 (done): gateway + edge installers, L2 generators, service
+  plane, split DNS, `apply` to real destinations, Wi-Fi client
+  interface (optimizer stub, ADR-012).
+- Phase 2: failover daemon, health probes, `ngpfi uplink *` live paths,
+  optimizer subsystem (NYC free mesh Wi-Fi uplink, ADR-012).
 - Phase 3: HaLow/BATMAN + LoRa/Meshtastic/Reticulum, MBN installer.
 - Phase 4: DTN service, deadmesh bridge + activation policy, reboot survival.
 - Phase 5: controller plane, renderer service, dashboards, alerts, web UI.

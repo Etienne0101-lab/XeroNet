@@ -1,0 +1,15 @@
+# wpa_supplicant client config — Wi-Fi client interface (Phase 1).
+# Template: layers/l2-router/openwrt-x86/templates/wpa_supplicant.conf.tmpl
+# For the Debian-style gateway image (non-OpenWrt). OpenWrt gateways use
+# the UCI wireless bundle instead. No SSIDs or credentials are rendered
+# here. Operator-managed network blocks live in
+# /var/lib/ngpfi/secrets/wifi-client.conf (0600); see
+# layers/l2-router/openwrt-x86/README.md. The interface stays down until
+# the Phase 2 optimizer attaches it (ADR-012).
+ctrl_interface=/var/run/wpa_supplicant
+update_config=1
+# network={
+# 	ssid="..."
+# 	key_mgmt=WPA-PSK
+# 	psk=<see /var/lib/ngpfi/secrets/wifi-client.psk>
+# }

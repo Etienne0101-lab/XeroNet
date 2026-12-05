@@ -11,9 +11,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ngpfi_parse_args "$@"
 ngpfi_log "NGP-FI controller installer (Phase 0: preflight + setup only)"
 ngpfi_log "arch=$(ngpfi_detect_arch) os=$(ngpfi_detect_os)"
-if [ "$NGPFI_DRY_RUN" != "1" ]; then
+if [ "$NGPFI_DRY_RUN" != "1" ] && [ -z "$NGPFI_ROOT" ]; then
     ngpfi_require_root
 fi
+R="$NGPFI_ROOT"
 ngpfi_ensure_dir "$NGPFI_STATE_DIR" 0755
 ngpfi_ensure_dir "$NGPFI_STATE_DIR/inventory" 0755
 ngpfi_ensure_dir "$NGPFI_STATE_DIR/dashboards" 0755

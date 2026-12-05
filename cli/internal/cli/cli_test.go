@@ -368,3 +368,76 @@ func TestCorruptFailoverStateIsTolerated(t *testing.T) {
 		t.Fatalf("failover with corrupt state exited %d, want %d (fresh start)", code, ExitOK)
 	}
 }
+
+// --- Phase 1: apply --root / --plan / --dry-run / --target ---
+
+func TestApplyRootPlanDryRunIdempotent(t *testing.T) {
+	root := repoRoot(t)
+	cfgPath := filepath.Join(root, "config", "examples", "single-node.yaml")
+	sandbox := t.TempDir()
+	// --plan writes nothing.
+	if code := Execute([]string{"apply", cfgPath, "--root", sandbox, "--plan"}); code != ExitOK {
+		t.Fatalf("apply --plan exited %d", code)
+	}
+	entries, err := os.ReadDir(sandbox)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("apply --plan wrote files to the sandbox: %v", entries)
+	}
+	// --dry-run writes nothing.
+	if code := Execute([]string{"apply", cfgPath, "--root", sandbox, "--dry-run"}); code != ExitOK {
+		t.Fatalf("apply --dry-run exited %d", code)
+	}
+	if entries, _ := os.ReadDir(sandbox); len(entries) != 0 {
+		t.Fatalf("apply --dry-run wrote files to the sandbox: %v", entries)
+	}
+	// Real apply writes the destination tree.
+	if code := Execute([]string{"apply", cfgPath, "--root", sandbox}); code != ExitOK {
+		t.Fatalf("apply --root exited %d", code)
+	}
+	nft := filepath.Join(sandbox, "etc", "nftables.d", "ngpfi.nft")
+	before, err := os.ReadFile(nft)
+	if err != nil {
+		t.Fatalf("apply did not write %s: %v", nft, err)
+	}
+	// Second apply: same bytes on disk (idempotent).
+	if code := Execute([]string{"apply", cfgPath, "--root", sandbox}); code != ExitOK {
+		t.Fatalf("second apply --root exited %d", code)
+	}
+	after, err := os.ReadFile(nft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatal("second apply changed the nftables ruleset (not idempotent)")
+	}
+}
+
+func TestApplyRootAndDirMutuallyExclusive(t *testing.T) {
+	root := repoRoot(t)
+	cfgPath := filepath.Join(root, "config", "examples", "single-node.yaml")
+	if code := Execute([]string{"apply", cfgPath, "--root", t.TempDir(), "--dir", t.TempDir()}); code != ExitGeneric {
+		t.Fatalf("apply with --root and --dir exited %d, want %d", code, ExitGeneric)
+	}
+}
+
+func TestRenderTargetFlag(t *testing.T) {
+	root := repoRoot(t)
+	cfgPath := filepath.Join(root, "config", "examples", "full-five-node.yaml")
+	out := t.TempDir()
+	if code := Execute([]string{"render", cfgPath, "--out", out, "--target", "opnsense"}); code != ExitOK {
+		t.Fatalf("render --target opnsense exited %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(out, "gn-01", "opnsense", "config.xml")); err != nil {
+		t.Fatalf("render --target opnsense did not write config.xml: %v", err)
+	}
+	if code := Execute([]string{"render", cfgPath, "--out", t.TempDir(), "--target", "bogus"}); code != ExitGeneric {
+		t.Fatalf("render --target bogus exited %d, want %d", code, ExitGeneric)
+	}
+	out2 := t.TempDir()
+	if code := Execute([]string{"render", cfgPath, "--out", out2, "--target", "openwrt"}); code != ExitOK {
+		t.Fatalf("render --target openwrt exited %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(out2, "gn-01", "opnsense", "config.xml")); !os.IsNotExist(err) {
+		t.Fatal("render --target openwrt must not write opnsense/config.xml")
+	}
+}

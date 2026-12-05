@@ -1,0 +1,41 @@
+# Homedroid service plane (Phase 1) — one-click appliances via proot/Docker.
+# Template: layers/l3-service/homedroid/docker-compose.yml.tmpl
+# Rendered by `ngpfi render` for edge nodes with the `homedroid` service.
+# All containers live on the service plane {{SERVICE_SUBNET}} with static
+# IPs, so split DNS (§6.5) can address them by name:
+# jellyfin.{{LOCAL_DOMAIN}} ({{JELLYFIN_IP}}), immich.{{LOCAL_DOMAIN}}
+# ({{IMMICH_IP}}), syncthing.{{LOCAL_DOMAIN}} ({{SYNCTHING_IP}}).
+# Images are upstream defaults; pin digests before a production rollout.
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    restart: unless-stopped
+    networks:
+      service-plane:
+        ipv4_address: {{JELLYFIN_IP}}
+    volumes:
+      - /var/lib/ngpfi/services/homedroid/jellyfin/config:/config
+      - /var/lib/ngpfi/services/homedroid/jellyfin/media:/media
+  immich:
+    image: ghcr.io/immich-app/immich-server:latest
+    restart: unless-stopped
+    networks:
+      service-plane:
+        ipv4_address: {{IMMICH_IP}}
+    volumes:
+      - /var/lib/ngpfi/services/homedroid/immich:/config
+  syncthing:
+    image: syncthing/syncthing:latest
+    restart: unless-stopped
+    networks:
+      service-plane:
+        ipv4_address: {{SYNCTHING_IP}}
+    volumes:
+      - /var/lib/ngpfi/services/homedroid/syncthing:/var/syncthing
+networks:
+  service-plane:
+    name: ngpfi-service-plane
+    driver: bridge
+    ipam:
+      config:
+        - subnet: {{SERVICE_SUBNET}}

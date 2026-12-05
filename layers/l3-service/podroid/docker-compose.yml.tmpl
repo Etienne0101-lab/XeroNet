@@ -1,0 +1,42 @@
+# Podroid service plane (Phase 1) — standard Docker containers.
+# Template: layers/l3-service/podroid/docker-compose.yml.tmpl
+# Rendered by `ngpfi render` for edge nodes with the `podroid` service.
+# All containers live on the service plane {{SERVICE_SUBNET}} with static
+# IPs, so split DNS (§6.5) can address them by name:
+# adguard.{{LOCAL_DOMAIN}} ({{ADGUARD_IP}}), uptime-kuma.{{LOCAL_DOMAIN}}
+# ({{UPTIME_KUMA_IP}}), vaultwarden.{{LOCAL_DOMAIN}} ({{VAULTWARDEN_IP}}).
+# Vaultwarden holds secrets: set its admin token via the service secret
+# file, never in this compose file (§7.3).
+services:
+  adguard:
+    image: adguard/adguardhome:latest
+    restart: unless-stopped
+    networks:
+      service-plane:
+        ipv4_address: {{ADGUARD_IP}}
+    volumes:
+      - /var/lib/ngpfi/services/podroid/adguard/work:/opt/adguardhome/work
+      - /var/lib/ngpfi/services/podroid/adguard/conf:/opt/adguardhome/conf
+  uptime-kuma:
+    image: louislam/uptime-kuma:latest
+    restart: unless-stopped
+    networks:
+      service-plane:
+        ipv4_address: {{UPTIME_KUMA_IP}}
+    volumes:
+      - /var/lib/ngpfi/services/podroid/uptime-kuma:/app/data
+  vaultwarden:
+    image: vaultwarden/server:latest
+    restart: unless-stopped
+    networks:
+      service-plane:
+        ipv4_address: {{VAULTWARDEN_IP}}
+    volumes:
+      - /var/lib/ngpfi/services/podroid/vaultwarden:/data
+networks:
+  service-plane:
+    name: ngpfi-service-plane
+    driver: bridge
+    ipam:
+      config:
+        - subnet: {{SERVICE_SUBNET}}

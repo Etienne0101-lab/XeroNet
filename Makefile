@@ -4,11 +4,11 @@
 
 GO      ?= go
 BIN     ?= ngpfi
-VERSION ?= 0.1.0-phase0
+VERSION ?= 0.2.0-phase1
 LDFLAGS := -s -w -X ngpfi/cli/internal/version.Version=$(VERSION)
 GOFLAGS ?= -mod=vendor
 
-.PHONY: build test vet install release sim clean fixtures doctor
+.PHONY: build test vet install release sim e2e clean fixtures doctor
 
 build:
 	$(GO) build $(GOFLAGS) -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BIN) ./cli/cmd/ngpfi
@@ -16,6 +16,7 @@ build:
 test: build
 	$(GO) vet $(GOFLAGS) ./...
 	$(GO) test $(GOFLAGS) -count=1 ./...
+	sh tests/integration/installers-idempotency.sh
 
 # vet is part of `test`, kept as its own target for CI clarity.
 vet:
@@ -40,10 +41,21 @@ release: clean
 	@echo "release artifacts in dist/ (unsigned — see Makefile note)"
 
 # Simulation harness self-tests (no radios, no Docker required).
+# The e2e test needs dnsmasq + dig + a built binary; where they are
+# absent `make sim` reports the skip plainly and stays green (CI has
+# neither), while `make e2e` hard-requires them.
 sim:
 	python3 sim/uplink-fault-injector/fault-injector.py --self-test
 	python3 sim/radio-emulator/emulator.py --self-test
 	python3 -c "import yaml,glob; [yaml.safe_load(open(f)) for f in glob.glob('sim/topology/*.yml')]; print('topologies: YAML OK')"
+	if command -v dnsmasq >/dev/null 2>&1 && command -v dig >/dev/null 2>&1; then \
+		sh tests/e2e/split-dns-and-uplink.sh; \
+	else \
+		echo "e2e: SKIPPED (dnsmasq/dig not installed on this host — run 'make e2e' where they exist)"; \
+	fi
+
+e2e: build
+	sh tests/e2e/split-dns-and-uplink.sh
 
 # Validate every bundled example + profile config.
 fixtures: build

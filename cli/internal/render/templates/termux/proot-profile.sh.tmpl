@@ -1,0 +1,27 @@
+#!/bin/sh
+# Termux proot-distro profile — NGP-FI service plane (Phase 1).
+# Template: layers/l3-service/termux/proot-profile.sh.tmpl
+# Rendered by `ngpfi render` for edge nodes with the `termux` service.
+# Run ON the edge node inside Termux:
+#   sh /var/lib/ngpfi/services/termux/proot-profile.sh
+# It installs a proot Debian environment serving custom Linux services on
+# the service plane {{SERVICE_SUBNET}} at {{TERMUX_IP}}
+# (termux.{{LOCAL_DOMAIN}}). Idempotent: re-running it is a no-op once the
+# distro exists. Nothing here runs on the gateway or in CI.
+set -eu
+TERMUX_IP="{{TERMUX_IP}}"
+SERVICE_SUBNET="{{SERVICE_SUBNET}}"
+DISTRO="debian"
+echo "[ngpfi-termux] service plane ${SERVICE_SUBNET}, this node ${TERMUX_IP}"
+if ! command -v proot-distro >/dev/null 2>&1; then
+    echo "[ngpfi-termux] installing proot-distro..."
+    pkg install -y proot-distro
+fi
+if proot-distro list | grep -q "^${DISTRO}"; then
+    echo "[ngpfi-termux] proot distro ${DISTRO} already installed"
+else
+    echo "[ngpfi-termux] installing proot distro ${DISTRO}..."
+    proot-distro install "${DISTRO}"
+fi
+echo "[ngpfi-termux] termux service plane ready at ${TERMUX_IP} (proot ${DISTRO})"
+echo "[ngpfi-termux] start services inside the distro with: proot-distro login ${DISTRO}"

@@ -1,0 +1,29 @@
+# OpenWrt UCI bundle (primary gateway target, ADR-003).
+# Template: layers/l2-router/openwrt-x86/templates/network.uci.tmpl
+# Rendered by `ngpfi render`. Apply on the gateway with: ngpfi apply <config>
+# (the installer writes /etc/uci-defaults/50-ngpfi, which imports this
+# bundle at first boot). Interface IPs are the first host of each
+# configured subnet. The Wi-Fi client section below is present only when
+# a `wlan` interface is configured (optimizer uplink, Phase 2).
+config interface 'wan'
+	option ifname '{{WAN}}'
+	option proto 'dhcp'
+
+config interface 'lan'
+	option ifname '{{LAN}}'
+	option proto 'static'
+	option ipaddr '{{LAN_IP}}'
+	option netmask '{{LAN_NETMASK}}'
+
+config interface 'mesh'
+	option ifname '{{MESH}}'
+	option proto 'static'
+	option ipaddr '{{MESH_IP}}'
+	option netmask '{{MESH_NETMASK}}'
+
+config interface 'mgmt'
+	option ifname '{{MGMT}}'
+	option proto 'static'
+	option ipaddr '{{MGMT_IP}}'
+	option netmask '{{MGMT_NETMASK}}'
+{{WLAN_NETWORK}}

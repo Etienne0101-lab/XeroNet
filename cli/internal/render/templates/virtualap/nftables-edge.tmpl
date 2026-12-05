@@ -1,0 +1,21 @@
+# nftables ruleset — VirtualAP edge node (Phase 1).
+# Template: layers/l2-router/virtualap/templates/nftables-edge.tmpl
+# Default-deny inbound (§7.3). Only loopback and established/related
+# traffic are accepted inbound; clients reach the mesh/uplink via the
+# forward chain, which the gateway ruleset governs.
+table inet ngpfi {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    iif "lo" accept
+    ct state established,related accept
+    # DNS/DHCP for associated Wi-Fi clients (served locally by dnsmasq).
+    iifname "wlan0" udp dport 53 accept
+    iifname "wlan0" tcp dport 53 accept
+    iifname "wlan0" udp dport 67 accept
+  }
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+    ct state established,related accept
+    iifname "wlan0" accept
+  }
+}

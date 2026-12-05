@@ -14,7 +14,7 @@ nodes:
     role: gateway
     hardware: legacy-pc
     uplinks: [depin, tvws, cellular, lora]
-    interfaces: {wan: eth0, lan: eth1, mesh: eth2, mgmt: eth3}
+    interfaces: {wan: eth0, lan: eth1, mesh: eth2, mgmt: eth3, wlan: wlan0}
 uplink:
   failover: strict-priority
   probe_interval_s: 30

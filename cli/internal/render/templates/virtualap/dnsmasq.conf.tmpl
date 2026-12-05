@@ -1,0 +1,10 @@
+# dnsmasq.conf — VirtualAP DHCP + split DNS (§6.5, Phase 1).
+# Template: layers/l2-router/virtualap/templates/dnsmasq.conf.tmpl
+# Rendered by `ngpfi render`. *.mesh.local is answered from the service
+# plane; every other name goes to the configured upstream (or the system
+# resolver when upstream is [system]).
+interface=wlan0
+dhcp-range={{CLIENT_POOL}}
+address=/{{LOCAL_DOMAIN}}/{{SERVICE_PLANE_IP}}
+{{SERVICE_ADDRESSES}}server=/{{LOCAL_DOMAIN}}/{{SERVICE_PLANE_IP}}
+{{UPSTREAM_DIRECTIVES}}{{UPSTREAM_SERVERS}}

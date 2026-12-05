@@ -15,7 +15,7 @@ nodes:
     hardware: android-arm64
     rootable: true
     radios: [wifi]
-    services: [homedroid, podroid]
+    services: [homedroid, podroid, termux]
 uplink:
   failover: strict-priority
   probe_interval_s: 30
