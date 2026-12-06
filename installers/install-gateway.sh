@@ -1,11 +1,12 @@
 #!/bin/sh
-# NGP-FI Gateway Node installer — Phase 3.
+# NGP-FI Gateway Node installer — Phase 4.
 # Full provisioning: OpenWrt x86 image handling + UCI bundle apply,
 # policy-routing tables, nftables ruleset install (default-deny),
 # health-probe daemon unit (Phase 2, real — NOT enabled here),
-# DTN + deadmesh placeholder units (NOT enabled — daemons land in
-# Phase 4), split DNS, optional Wi-Fi client interface (optimizer),
-# L5 overlay artifacts (Phase 3 — validated, never activated).
+# DTN queue + deadmesh units (Phase 4, real — NOT enabled here; the
+# failover daemon manages them), split DNS, optional Wi-Fi client
+# interface (optimizer), L5 overlay artifacts (Phase 3 — validated,
+# never activated), DTN hook script install (Phase 4).
 # Idempotent; supports --dry-run and --root <dir> (sandbox: every target
 # path is prefixed with the root, so a real run under --root never touches
 # the live system).
@@ -143,8 +144,9 @@ else
 fi
 
 # --- 8. Units: health-probe is real (Phase 2 daemon); DTN + deadmesh
-#     are still placeholders (Phase 4). Nothing is enabled here
-#     (ADR-010): enable the prober by hand once provisioned:
+#     are real in Phase 4 (dtn serve + the SOCKS5 bridge, managed by
+#     the failover daemon — never enabled by hand, ADR-010/021).
+#     Enable the prober by hand once provisioned:
 #       systemctl enable --now ngpfi-health-probe.service
 for unit in health-probe dtn-queue deadmesh; do
     if [ -f "$R/etc/systemd/system/ngpfi-$unit.service" ]; then
@@ -152,8 +154,11 @@ for unit in health-probe dtn-queue deadmesh; do
             health-probe)
                 ngpfi_log "unit installed (real daemon — NOT enabled; enable with: systemctl enable --now ngpfi-health-probe.service): ngpfi-$unit.service"
                 ;;
-            *)
-                ngpfi_log "unit installed (NOT enabled — placeholder, daemon lands in Phase 4): ngpfi-$unit.service"
+            dtn-queue)
+                ngpfi_log "unit installed (real DTN service — NOT enabled; the failover daemon manages it, see docs/operations-runbook.md): ngpfi-$unit.service"
+                ;;
+            deadmesh)
+                ngpfi_log "unit installed (real deadmesh bridge — NOT enabled; the failover daemon starts it only on P4, ADR-021): ngpfi-$unit.service"
                 ;;
         esac
     fi
@@ -213,4 +218,19 @@ if [ -z "$(ls "$R"/etc/ngpfi/*/overlay/ 2>/dev/null)" ]; then
     ngpfi_log "no overlay configured (security.wireguard_overlay none/empty) — skipping"
 fi
 
-ngpfi_log "gateway installer Phase 3 complete."
+# --- 11. DTN hook script (Phase 4, ADR-019): the failover daemon
+#     calls it on p4-enter / uplink-up / p4-leave. Installed 0755,
+#     copy-if-changed (idempotent); the daemon falls back to inline
+#     file operations when the script is absent.
+HOOK_SRC="$SCRIPT_DIR/../layers/l5-overlay/dtn/dtn-hook.sh"
+HOOK_DST="$R/usr/local/lib/ngpfi/dtn-hook.sh"
+if [ -f "$HOOK_SRC" ]; then
+    ngpfi_ensure_dir "$R/usr/local/lib/ngpfi" 0755
+    ngpfi_copy_if_changed "$HOOK_SRC" "$HOOK_DST"
+    chmod 0755 "$HOOK_DST" 2>/dev/null || true
+    ngpfi_log "DTN hook installed: $HOOK_DST (p4-enter / uplink-up / p4-leave)"
+else
+    ngpfi_log "DTN hook source missing ($HOOK_SRC) — daemon uses the inline file-op fallback"
+fi
+
+ngpfi_log "gateway installer Phase 4 complete."

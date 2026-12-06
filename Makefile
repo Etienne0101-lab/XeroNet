@@ -1,10 +1,10 @@
-# NGP-FI Makefile — Phase 3
+# NGP-FI Makefile — Phase 4
 # Targets: build | test | vet | install | release | sim | e2e | chaos | soak | fixtures | doctor | clean
 # Go toolchain: expects `go` on PATH, or set GO=/path/to/go (see README).
 
 GO      ?= go
 BIN     ?= ngpfi
-VERSION ?= 0.4.0-phase3
+VERSION ?= 0.5.0-phase4
 LDFLAGS := -s -w -X ngpfi/cli/internal/version.Version=$(VERSION)
 GOFLAGS ?= -mod=vendor
 
@@ -62,11 +62,16 @@ sim:
 # mid-test node removal, HaLow radio-loss -> LoRa takeover, plus the
 # gateway-HA promotion measurement (the 10 s target is a G5 gate —
 # Phase 3 measures and reports honestly, re-verified in Phase 5).
+# Phase 4 (Gate G4): DTN queue + flush on uplink-up, deadmesh
+# activation policy (P4 only, drained on recovery), reboot survival
+# (kill -9 with the queue intact).
 chaos: build
 	python3 tests/chaos/uplink-cascade.py
 	python3 tests/chaos/nyc-wifi.py
 	python3 tests/chaos/mesh-chaos.py
 	python3 tests/chaos/ha-promotion.py
+	python3 tests/chaos/dtn-deadmesh.py
+	python3 tests/chaos/dtn-reboot.py
 
 # 30-minute failover soak (Phase 2, Gate G2 c). Takes ~31 minutes wall
 # clock; do not shorten it. Evidence lands in tests/chaos/soak-*.md.

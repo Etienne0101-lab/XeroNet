@@ -23,7 +23,9 @@ import (
 	"ngpfi/cli/internal/apply"
 	"ngpfi/cli/internal/config"
 	"ngpfi/cli/internal/daemon"
+	"ngpfi/cli/internal/deadmesh"
 	"ngpfi/cli/internal/doctor"
+	"ngpfi/cli/internal/dtn"
 	"ngpfi/cli/internal/failover"
 	"ngpfi/cli/internal/mesh"
 	"ngpfi/cli/internal/optimizer"
@@ -65,6 +67,16 @@ type options struct {
 	ProbeInterval int    // seconds; 0 = config default (30s)
 	FaultInjector string // sim backend URL (NGPFI_FAULT_INJECTOR)
 	MaxCycles     int    // daemon cycle cap; 0 = run until stopped (test/chaos only)
+	// DTN / deadmesh options (Phase 4).
+	Destination    string // --destination (dtn enqueue)
+	Payload        string // --payload (dtn enqueue, inline bytes)
+	PayloadFile    string // --payload-file (dtn enqueue, read from file)
+	Priority       string // --priority (dtn enqueue; default bulk)
+	Listen         string // --listen (deadmesh serve)
+	MetricsAddr    string // --metrics-addr (daemon /metrics; "" = disabled)
+	MetricsAddrSet bool   // --metrics-addr was given explicitly
+	DeadmeshListen string // --deadmesh-listen (daemon bridge)
+	FlushInterval  int    // --flush-interval seconds; 0 = 60s default
 }
 
 // Execute runs the CLI; args excludes the program name.
@@ -107,6 +119,8 @@ func Execute(args []string) int {
 		return cmdMesh(opts, rest)
 	case "dtn":
 		return cmdDTN(opts, rest)
+	case "deadmesh":
+		return cmdDeadmesh(opts, rest)
 	case "services":
 		return cmdServices(opts, rest)
 	case "logs":
@@ -194,6 +208,59 @@ func parseArgs(args []string) (options, []string, error) {
 				return opts, nil, fmt.Errorf("--max-cycles requires a non-negative number")
 			}
 			opts.MaxCycles = n
+		case a == "--destination" || strings.HasPrefix(a, "--destination="):
+			v, err := takeValue("--destination")
+			if err != nil {
+				return opts, nil, err
+			}
+			opts.Destination = v
+		case a == "--payload" || strings.HasPrefix(a, "--payload="):
+			v, err := takeValue("--payload")
+			if err != nil {
+				return opts, nil, err
+			}
+			opts.Payload = v
+		case a == "--payload-file" || strings.HasPrefix(a, "--payload-file="):
+			v, err := takeValue("--payload-file")
+			if err != nil {
+				return opts, nil, err
+			}
+			opts.PayloadFile = v
+		case a == "--priority" || strings.HasPrefix(a, "--priority="):
+			v, err := takeValue("--priority")
+			if err != nil {
+				return opts, nil, err
+			}
+			opts.Priority = v
+		case a == "--listen" || strings.HasPrefix(a, "--listen="):
+			v, err := takeValue("--listen")
+			if err != nil {
+				return opts, nil, err
+			}
+			opts.Listen = v
+		case a == "--metrics-addr" || strings.HasPrefix(a, "--metrics-addr="):
+			v, err := takeValue("--metrics-addr")
+			if err != nil {
+				return opts, nil, err
+			}
+			opts.MetricsAddr = v
+			opts.MetricsAddrSet = true
+		case a == "--deadmesh-listen" || strings.HasPrefix(a, "--deadmesh-listen="):
+			v, err := takeValue("--deadmesh-listen")
+			if err != nil {
+				return opts, nil, err
+			}
+			opts.DeadmeshListen = v
+		case a == "--flush-interval" || strings.HasPrefix(a, "--flush-interval="):
+			v, err := takeValue("--flush-interval")
+			if err != nil {
+				return opts, nil, err
+			}
+			var n int
+			if _, err := fmt.Sscanf(v, "%d", &n); err != nil || n <= 0 {
+				return opts, nil, fmt.Errorf("--flush-interval requires a positive number of seconds")
+			}
+			opts.FlushInterval = n
 		case a == "--config" || strings.HasPrefix(a, "--config="):
 			v, err := takeValue("--config")
 			if err != nil {
@@ -761,7 +828,7 @@ func loadOptimizerState(opts options) (*optimizer.State, error) {
 
 func cmdUplinkFailover(opts options, rest []string) int {
 	if opts.ActivateD {
-		return failJSON(opts, ExitPrecond, "deadmesh activation lands in Phase 4 (activation policy + SOCKS5 bridge)")
+		return cmdUplinkFailoverActivateDeadmesh(opts, rest)
 	}
 	if len(rest) < 1 {
 		return failJSON(opts, ExitGeneric, "usage: ngpfi uplink failover <tier> [--sticky]")
@@ -770,6 +837,13 @@ func cmdUplinkFailover(opts options, rest []string) int {
 	if !ok {
 		return failJSON(opts, ExitValidation, fmt.Sprintf("invalid tier %q (want p1|p2|p3|p4 or depin|tvws|cellular|lora)", rest[0]))
 	}
+	return cmdUplinkFailoverManual(opts, tier)
+}
+
+// cmdUplinkFailoverManual is the plain manual-failover path (shared by
+// the normal command and the --activate-deadmesh entrypoint, which pins
+// P4 first and then handles the bridge).
+func cmdUplinkFailoverManual(opts options, tier failover.Tier) int {
 	st := NewFailoverState()
 	if existing, err := loadFailoverState(opts); err == nil && existing != nil {
 		st = *existing
@@ -796,6 +870,57 @@ func cmdUplinkFailover(opts options, rest []string) int {
 	detail += " (the daemon applies it within one probe interval)"
 	appendDaemonEvent(opts, "override-set", tier, detail)
 	return emit(opts, ExitOK, "ok", map[string]interface{}{"active": fmt.Sprintf("P%d", int(next.Active)), "dtn_enabled": next.DTNEnabled, "actions": actions}, detail)
+}
+
+// cmdUplinkFailoverActivateDeadmesh implements the deadmesh unit's
+// entrypoint: `ngpfi uplink failover p4 --activate-deadmesh` (ADR-021).
+// It pins P4 (manual failover, same as the plain path), then polls up
+// to 10 s for the daemon-managed bridge (deadmesh-state.json active).
+// If no daemon manages the bridge, it serves in the foreground until
+// SIGINT/SIGTERM — the unit file's Restart=always brings it back.
+// The bridge refuses to start unless the failover state says P4.
+func cmdUplinkFailoverActivateDeadmesh(opts options, rest []string) int {
+	if len(rest) < 1 {
+		return failJSON(opts, ExitGeneric, "usage: ngpfi uplink failover p4 --activate-deadmesh")
+	}
+	tier, ok := failover.ParseTier(rest[0])
+	if !ok || tier != failover.P4 {
+		return failJSON(opts, ExitValidation, "--activate-deadmesh only applies to p4 (the bridge is active only on P4, ADR-021)")
+	}
+	// Pin P4 first (the plain manual-failover path).
+	code := cmdUplinkFailoverManual(opts, tier)
+	if code != ExitOK {
+		return code
+	}
+	// Poll for the daemon-managed bridge (10 s).
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, err := deadmesh.ReadState(stateDir(opts)); err == nil && st.Active {
+			return emit(opts, ExitOK, "ok", map[string]interface{}{"active": "P4", "deadmesh": "daemon-managed", "listening": st.Listening},
+				fmt.Sprintf("deadmesh bridge active (daemon-managed) on %s", st.Listening))
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	// Foreground fallback: no daemon manages the bridge, so this
+	// process serves it until stopped. The failover state says P4
+	// (we just pinned it), so the policy check passes.
+	listen := opts.Listen
+	if listen == "" {
+		listen = "127.0.0.1:1080"
+	}
+	srv, err := deadmesh.Start(deadmesh.Config{Listen: listen, StateDir: stateDir(opts)}, "P4")
+	if err != nil {
+		if err == deadmesh.ErrNotP4 {
+			return failJSON(opts, ExitPrecond, "deadmesh refused: active tier is not P4")
+		}
+		return failJSON(opts, ExitGeneric, err.Error())
+	}
+	fmt.Fprintf(os.Stderr, "ngpfi: deadmesh bridge listening on %s (foreground; no daemon manages it)\n", srv.Addr())
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	<-ctx.Done()
+	srv.Stop()
+	return ExitOK
 }
 
 // appendDaemonEvent appends one structured event to ngpfi.log so a
@@ -911,6 +1036,28 @@ func cmdDaemon(opts options) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	lg := log.New(os.Stderr, "ngpfi-daemon: ", log.LstdFlags)
+	// Phase 4 (ADR-022): /metrics defaults to 127.0.0.1:9100 (the
+	// address rendered prometheus.yml scrapes). --metrics-addr or
+	// NGPFI_METRICS_ADDR overrides; an empty value disables it.
+	metricsAddr := "127.0.0.1:9100"
+	if opts.MetricsAddrSet {
+		metricsAddr = opts.MetricsAddr
+	} else if env, ok := os.LookupEnv("NGPFI_METRICS_ADDR"); ok {
+		metricsAddr = env
+	}
+	deadmeshListen := opts.DeadmeshListen
+	if deadmeshListen == "" {
+		deadmeshListen = os.Getenv("NGPFI_DEADMESH_LISTEN")
+	}
+	flushInterval := time.Duration(0)
+	if opts.FlushInterval > 0 {
+		flushInterval = time.Duration(opts.FlushInterval) * time.Second
+	} else if env := os.Getenv("NGPFI_DTN_FLUSH_INTERVAL_S"); env != "" {
+		var n int
+		if _, err := fmt.Sscanf(env, "%d", &n); err == nil && n > 0 {
+			flushInterval = time.Duration(n) * time.Second
+		}
+	}
 	err := daemon.Run(ctx, daemon.Config{
 		StateDir:      stateDir(opts),
 		ConfigPath:    cfgPath,
@@ -920,6 +1067,9 @@ func cmdDaemon(opts options) int {
 		Routing:       rt,
 		MaxCycles:     opts.MaxCycles,
 		Logger:        lg,
+		MetricsAddr:   metricsAddr,
+		DeadmeshListen: deadmeshListen,
+		DTNFlushInterval: flushInterval,
 	})
 	if err != nil {
 		return failJSON(opts, ExitGeneric, err.Error())
@@ -1119,32 +1269,250 @@ func cmdMesh(opts options, rest []string) int {
 	return emit(opts, ExitOK, "ok", data, "")
 }
 
+// cmdDTN implements `ngpfi dtn` (Phase 4, ADR-019/020): the DTN
+// Bundle Protocol v7 queue service. Subcommands:
+//
+//	queue [--json]   report depth per class, oldest age, bundles
+//	enqueue --destination D --priority P (--payload S | --payload-file F)
+//	flush            deliver queued bundles in priority order now
+//	serve            standalone flush scheduler (loop; --daemon is an alias)
+//	                 auto-flushes only while a failover-state.json exists
+//	                 and says the active tier is not P4
+//
+// A missing store reads as an empty queue (exit 0); a corrupt snapshot
+// with no WAL is exit 1. Enqueue is allowed outside P4 by design
+// (operator/test path — the queue fills while the uplink is down and
+// drains when it returns).
 func cmdDTN(opts options, rest []string) int {
 	if opts.Daemon {
-		return failJSON(opts, ExitPrecond, "DTN queue daemon lands in Phase 4 (Bundle Protocol v7 service)")
+		return cmdDTNServe(opts)
 	}
 	if len(rest) < 1 {
-		return failJSON(opts, ExitGeneric, "usage: ngpfi dtn queue | ngpfi dtn flush")
+		return failJSON(opts, ExitGeneric, "usage: ngpfi dtn queue | ngpfi dtn enqueue --destination <d> [--priority <p>] (--payload <s> | --payload-file <f>) | ngpfi dtn flush | ngpfi dtn serve")
 	}
 	switch rest[0] {
 	case "queue":
-		qPath := filepath.Join(stateDir(opts), "dtn-queue.json")
-		data, err := os.ReadFile(qPath)
-		if err != nil {
-			return failJSON(opts, ExitPrecond, "DTN service not installed (lands in Phase 4); nothing queued")
-		}
-		var q interface{}
-		if err := json.Unmarshal(data, &q); err != nil {
-			return failJSON(opts, ExitGeneric, fmt.Sprintf("corrupt DTN queue state: %v", err))
-		}
-		return emit(opts, ExitOK, "ok", map[string]interface{}{"queue": q}, "DTN queue loaded")
+		return cmdDTNQueue(opts)
+	case "enqueue":
+		return cmdDTNEnqueue(opts)
 	case "flush":
-		if _, err := os.Stat(filepath.Join(stateDir(opts), "dtn-queue.json")); err != nil {
-			return failJSON(opts, ExitPrecond, "DTN service not installed (lands in Phase 4); nothing to flush")
-		}
-		return emit(opts, ExitOK, "ok", map[string]interface{}{"flushed": true}, "DTN flush requested (sync on next uplink-up event)")
+		return cmdDTNFlush(opts)
+	case "serve":
+		return cmdDTNServe(opts)
 	default:
 		return failJSON(opts, ExitGeneric, fmt.Sprintf("unknown dtn subcommand %q", rest[0]))
+	}
+}
+
+// cmdDTNQueue reports the queue: per-class depth, total, oldest
+// bundle age, and the bundle list.
+func cmdDTNQueue(opts options) int {
+	st, err := dtn.Open(stateDir(opts))
+	if err != nil {
+		return failJSON(opts, ExitGeneric, err.Error())
+	}
+	stats, err := st.Stats()
+	if err != nil {
+		return failJSON(opts, ExitGeneric, err.Error())
+	}
+	bundles, err := st.List()
+	if err != nil {
+		return failJSON(opts, ExitGeneric, err.Error())
+	}
+	list := make([]map[string]interface{}, 0, len(bundles))
+	for _, b := range bundles {
+		list = append(list, map[string]interface{}{
+			"id": b.ID, "destination": b.Destination, "priority": b.Priority,
+			"bytes": b.Bytes, "queued_at": b.QueuedAt, "seq": b.Seq,
+		})
+	}
+	data := map[string]interface{}{
+		"total": stats.Total, "depth": stats.Depth,
+		"oldest_id": stats.OldestID, "oldest_age_s": stats.OldestAgeS,
+		"enqueued_total": stats.Enqueued, "flushed_total": stats.Flushed,
+		"bundles": list,
+	}
+	if opts.JSON {
+		return emit(opts, ExitOK, "ok", data, "")
+	}
+	if stats.Total == 0 {
+		fmt.Println("DTN queue: empty")
+		return ExitOK
+	}
+	fmt.Printf("DTN queue: %d bundle(s) — interactive %d, bulk %d, background %d; oldest %s (%.0fs)\n",
+		stats.Total, stats.Depth[dtn.PriorityInteractive], stats.Depth[dtn.PriorityBulk], stats.Depth[dtn.PriorityBackground],
+		stats.OldestID, stats.OldestAgeS)
+	for _, b := range bundles {
+		fmt.Printf("  %-10s %-11s %6d bytes -> %s\n", b.ID, b.Priority, b.Bytes, b.Destination)
+	}
+	return ExitOK
+}
+
+// cmdDTNEnqueue stores one bundle. The payload comes from --payload
+// (inline) or --payload-file (read from disk); --priority defaults to
+// bulk and must be a known class.
+func cmdDTNEnqueue(opts options) int {
+	if opts.Destination == "" {
+		return failJSON(opts, ExitValidation, "dtn enqueue requires --destination <dtn-uri>")
+	}
+	priority := opts.Priority
+	if priority == "" {
+		priority = dtn.PriorityBulk
+	}
+	var payload []byte
+	switch {
+	case opts.PayloadFile != "":
+		data, err := os.ReadFile(opts.PayloadFile)
+		if err != nil {
+			return failJSON(opts, ExitGeneric, fmt.Sprintf("cannot read payload file %s: %v", opts.PayloadFile, err))
+		}
+		payload = data
+	case opts.Payload != "":
+		payload = []byte(opts.Payload)
+	default:
+		return failJSON(opts, ExitValidation, "dtn enqueue requires --payload <bytes> or --payload-file <path>")
+	}
+	st, err := dtn.Open(stateDir(opts))
+	if err != nil {
+		return failJSON(opts, ExitGeneric, err.Error())
+	}
+	b, err := st.Enqueue(opts.Destination, priority, payload)
+	if err != nil {
+		return failJSON(opts, ExitValidation, err.Error())
+	}
+	return emit(opts, ExitOK, "ok", map[string]interface{}{
+		"id": b.ID, "destination": b.Destination, "priority": b.Priority,
+		"bytes": b.Bytes, "queued_at": b.QueuedAt, "seq": b.Seq,
+	}, fmt.Sprintf("enqueued bundle %s (%d bytes, %s) -> %s", b.ID, b.Bytes, b.Priority, b.Destination))
+}
+
+// cmdDTNFlush delivers queued bundles now, in priority order, through
+// the sink transport (handoff to the restored IP uplink, recorded in
+// the delivery log). It stops at the first transport error; bundles
+// already sent stay delivered, the rest stay queued.
+func cmdDTNFlush(opts options) int {
+	st, err := dtn.Open(stateDir(opts))
+	if err != nil {
+		return failJSON(opts, ExitGeneric, err.Error())
+	}
+	flushed, err := st.Flush(context.Background(), &dtn.SinkTransport{StateDir: stateDir(opts)})
+	if err != nil {
+		return failJSON(opts, ExitGeneric, fmt.Sprintf("flush stopped after %d bundle(s): %v", len(flushed), err))
+	}
+	ids := make([]string, 0, len(flushed))
+	for _, b := range flushed {
+		ids = append(ids, b.ID)
+	}
+	return emit(opts, ExitOK, "ok", map[string]interface{}{"flushed": len(flushed), "ids": ids},
+		fmt.Sprintf("flushed %d bundle(s)", len(flushed)))
+}
+
+// cmdDTNServe runs the standalone flush scheduler: every interval it
+// reads the failover state and flushes (timer / marker) when the
+// active tier is not P4. With no failover-state.json it never
+// auto-flushes (manual `dtn flush` still works); it just waits for
+// SIGINT/SIGTERM.
+func cmdDTNServe(opts options) int {
+	st, err := dtn.Open(stateDir(opts))
+	if err != nil {
+		return failJSON(opts, ExitGeneric, err.Error())
+	}
+	interval := time.Duration(opts.FlushInterval) * time.Second
+	if interval <= 0 {
+		if env := os.Getenv("NGPFI_DTN_FLUSH_INTERVAL_S"); env != "" {
+			var n int
+			if _, err := fmt.Sscanf(env, "%d", &n); err == nil && n > 0 {
+				interval = time.Duration(n) * time.Second
+			}
+		}
+	}
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	svc := dtn.NewService(st, &dtn.SinkTransport{StateDir: stateDir(opts)}, interval)
+	fmt.Fprintf(os.Stderr, "ngpfi: DTN flush scheduler running (interval %v; auto-flush only with failover state, never on P4)\n", interval)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	tick := func() {
+		active := ""
+		if fs, err := loadFailoverState(opts); err == nil && fs != nil {
+			active = fmt.Sprintf("P%d", int(fs.Active))
+		}
+		if active == "" {
+			return // no failover state: never auto-flush
+		}
+		if flushed, err := svc.Tick(ctx, active); err != nil {
+			fmt.Fprintf(os.Stderr, "ngpfi: DTN flush tick failed: %v\n", err)
+		} else if len(flushed) > 0 {
+			fmt.Fprintf(os.Stderr, "ngpfi: DTN flush delivered %d bundle(s)\n", len(flushed))
+		}
+	}
+	tick()
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ExitOK
+		case <-t.C:
+			tick()
+		}
+	}
+}
+
+// cmdDeadmesh implements `ngpfi deadmesh status|serve` (ADR-021).
+// serve refuses (exit 3) unless the failover state says P4.
+func cmdDeadmesh(opts options, rest []string) int {
+	if len(rest) < 1 {
+		return failJSON(opts, ExitGeneric, "usage: ngpfi deadmesh status | ngpfi deadmesh serve [--listen <addr>]")
+	}
+	switch rest[0] {
+	case "status":
+		st, err := deadmesh.ReadState(stateDir(opts))
+		if err != nil {
+			return failJSON(opts, ExitGeneric, err.Error())
+		}
+		data := map[string]interface{}{
+			"active": st.Active, "listening": st.Listening,
+			"active_tier": st.ActiveTier, "sessions": st.Sessions,
+			"started_at": st.StartedAt,
+		}
+		if opts.JSON {
+			return emit(opts, ExitOK, "ok", data, "")
+		}
+		if !st.Active {
+			fmt.Println("deadmesh: inactive (bridge runs only on P4)")
+			return ExitOK
+		}
+		fmt.Printf("deadmesh: active on %s (tier %s, %d session(s))\n", st.Listening, st.ActiveTier, st.Sessions)
+		return ExitOK
+	case "serve":
+		fs, err := loadFailoverState(opts)
+		if err != nil || fs == nil {
+			return failJSON(opts, ExitPrecond, "deadmesh serve refused: no failover state (bridge runs only on P4)")
+		}
+		if fmt.Sprintf("P%d", int(fs.Active)) != "P4" {
+			return failJSON(opts, ExitPrecond, fmt.Sprintf("deadmesh serve refused: active tier is P%d — the bridge runs only on P4 (ADR-021)", int(fs.Active)))
+		}
+		listen := opts.Listen
+		if listen == "" {
+			listen = "127.0.0.1:1080"
+		}
+		srv, err := deadmesh.Start(deadmesh.Config{Listen: listen, StateDir: stateDir(opts)}, "P4")
+		if err != nil {
+			if err == deadmesh.ErrNotP4 {
+				return failJSON(opts, ExitPrecond, "deadmesh refused: active tier is not P4")
+			}
+			return failJSON(opts, ExitGeneric, err.Error())
+		}
+		fmt.Fprintf(os.Stderr, "ngpfi: deadmesh bridge listening on %s (P4 only)\n", srv.Addr())
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		<-ctx.Done()
+		srv.Stop()
+		return ExitOK
+	default:
+		return failJSON(opts, ExitGeneric, fmt.Sprintf("unknown deadmesh subcommand %q", rest[0]))
 	}
 }
 

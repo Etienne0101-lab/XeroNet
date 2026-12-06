@@ -192,21 +192,30 @@ type DTNQueue struct {
 	Bundles []DTNBundle `json:"bundles"`
 }
 
-// DTNBundle is one queued bundle.
+// DTNBundle is one queued bundle (ADR-019): opaque payload,
+// destination, class, and sequence. Priority is empty in a Phase 3
+// snapshot and reads as bulk; seq is the store sequence (FIFO within
+// a class) and is 0 in a Phase 3 snapshot (order = file order).
 type DTNBundle struct {
 	ID          string `json:"id"`
 	Destination string `json:"destination"`
 	Bytes       int    `json:"bytes"`
 	QueuedAt    string `json:"queued_at"` // RFC 3339
+	Priority    string `json:"priority,omitempty"`
+	Seq         uint64 `json:"seq,omitempty"`
 }
 
 // ValidateDTNQueue checks a dtn-queue.json document against the schema:
-// bundles must have an id, a destination, and a non-negative size.
+// bundles must have an id, a destination, and a non-negative size; a
+// present priority must be a known class (absent reads as bulk in
+// Phase 4); ids must be unique. A Phase 3 {"bundles":[]} document
+// loads as empty.
 func ValidateDTNQueue(data []byte) error {
 	var q DTNQueue
 	if err := json.Unmarshal(data, &q); err != nil {
 		return fmt.Errorf("dtn-queue.json: invalid JSON: %w", err)
 	}
+	seen := map[string]bool{}
 	for i, b := range q.Bundles {
 		if b.ID == "" {
 			return fmt.Errorf("dtn-queue.json: bundle %d has no id", i)
@@ -217,6 +226,13 @@ func ValidateDTNQueue(data []byte) error {
 		if b.Bytes < 0 {
 			return fmt.Errorf("dtn-queue.json: bundle %s has negative size", b.ID)
 		}
+		if b.Priority != "" && b.Priority != "interactive" && b.Priority != "bulk" && b.Priority != "background" {
+			return fmt.Errorf("dtn-queue.json: bundle %s has unknown priority %q", b.ID, b.Priority)
+		}
+		if seen[b.ID] {
+			return fmt.Errorf("dtn-queue.json: duplicate bundle id %q", b.ID)
+		}
+		seen[b.ID] = true
 	}
 	return nil
 }

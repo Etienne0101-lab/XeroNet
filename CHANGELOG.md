@@ -5,6 +5,69 @@ once the first release ships; Phase 0–5 use `0.N.0-phaseN` pre-release tags.
 
 ## [Unreleased]
 
+## [0.5.0-phase4] — 2026-12-06
+### Added
+- DTN Bundle Protocol v7 queue service (`cli/internal/dtn`):
+  append-only JSON-lines WAL (`dtn/wal.log`, fsync on every record)
+  + opaque payload files (`dtn/payloads/<id>.bin`) + snapshot
+  (`dtn-queue.json`, Phase 3 format extended with `priority`/`seq`)
+  + flock + delivery audit log (`dtn-deliveries.jsonl`). Enqueue
+  order payload → WAL → snapshot; replay stops at the first torn WAL
+  line and truncates it (kill -9 recovery); no WAL → snapshot load
+  (Phase 3 `{"bundles":[]}` loads empty, missing priority reads as
+  bulk); orphan payloads reaped on open; compaction past 512 WAL
+  lines. Delivery is at-least-once (Send, then dequeue record).
+  Priority classes interactive > bulk > background, strict, FIFO
+  within a class by sequence; flush stops at the first transport
+  error. BPv7 subset per ADR-020: bundle model, persistent queue,
+  priority scheduling, flush ordering, delivery log, metrics are
+  implemented; CBOR wire encoding, custody transfer,
+  fragmentation/reassembly, expiry, Reticulum/LoRa carriage, and
+  automatic capture of failed IP traffic are deferred and never
+  claimed as done. `Transport` + `SinkTransport` is the wire seam.
+- Deadmesh SOCKS5 bridge (`cli/internal/deadmesh`, ADR-021): minimal
+  RFC 1928, no-auth, CONNECT-only (other commands → 0x07; UDP
+  ASSOCIATE → 0x07), ATYP 0x01/0x03/0x04, 10 s dial timeout.
+  Policy enforced in code: `Start` returns `ErrNotP4` unless the
+  active tier is P4; `deadmesh serve` refuses (exit 3) unless the
+  failover state says P4. Pluggable `Dialer` (mesh binding is a
+  Phase 5 seam). State file `deadmesh-state.json` + `deadmesh.lock`.
+- Daemon integration (ADR-019/021/022): opens the DTN store at
+  startup (logs recovered depth), serves `GET /metrics` on loopback
+  (default `127.0.0.1:9100`, configurable, `""` disables; actual
+  address in `metrics-addr`), starts the deadmesh bridge on
+  `dtn-enabled` and stops it (5 s drain) on `dtn-disabled`, runs the
+  DTN hook (`NGPFI_DTN_HOOK` → `/usr/local/lib/ngpfi/dtn-hook.sh` →
+  inline file-op fallback with warning), flushes the queue
+  immediately on uplink-up and on the timer / flush-requested marker
+  (never on P4). `ngpfi daemon` gains `--metrics-addr`,
+  `--deadmesh-listen`, `--flush-interval`.
+- CLI: `dtn queue [--json]` (missing store = empty queue, exit 0;
+  corrupt snapshot with no WAL = exit 1), `dtn enqueue
+  --destination … --priority … (--payload … | --payload-file …)`,
+  `dtn flush`, `dtn serve` (`dtn --daemon` kept as alias; never
+  auto-flushes without a `failover-state.json`), `deadmesh
+  status|serve`, and the real `uplink failover p4 --activate-deadmesh`
+  path (pins P4, polls ≤ 10 s for the daemon-managed bridge,
+  foreground fallback only when no daemon manages it).
+- `overlay.DTNBundle` gains `priority`/`seq`; `ValidateDTNQueue`
+  validates priority + duplicate ids. Rendered `dtn-queue.service`
+  now starts `ngpfi dtn serve` (still installed, never enabled —
+  ADR-010). `install-gateway.sh` installs the DTN hook script to
+  `/usr/local/lib/ngpfi/dtn-hook.sh` (0755, copy-if-changed).
+- Prometheus metrics (ADR-022): `dtn_queue_depth{class}` +
+  `dtn_oldest_bundle_age_seconds` gauges, `dtn_bundles_enqueued_total`
+  / `dtn_bundles_flushed_total` counters derived at scrape time from
+  the WAL and the delivery log.
+- Chaos tests: `tests/chaos/dtn-deadmesh.py` (queue on P4, bridge
+  inactive on P1–P3 / active on P4 / drained on recovery, flush in
+  priority order, /metrics) and `tests/chaos/dtn-reboot.py` (real
+  kill -9 with the queue intact, evidence artifact
+  `tests/chaos/dtn-reboot-<timestamp>.md`); `chaos_lib.py` gains
+  ephemeral deadmesh/metrics ports, `extra_env`, daemon kill9/
+  restart, `dtn_queue()` / `deliveries()` / `metrics_text()` /
+  `deadmesh_state()` / `tcp_connectable()`.
+
 ## [0.4.0-phase3] — 2026-12-05
 ### Added
 - L1 mesh/radio: HaLow + BATMAN-adv bring-up as real configs

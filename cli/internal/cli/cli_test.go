@@ -67,13 +67,44 @@ func TestUplinkFailoverRoundTrip(t *testing.T) {
 	}
 }
 
-func TestDTNPreconditions(t *testing.T) {
+// Phase 4 (ADR-019/020): the DTN commands are real now — enqueue,
+// queue, flush round-trip through the on-disk store, and the CLI
+// flush delivers in priority order.
+func TestDTNCommands(t *testing.T) {
 	t.Setenv("NGPFI_STATE_DIR", t.TempDir())
-	if code := Execute([]string{"dtn", "queue"}); code != ExitPrecond {
-		t.Fatalf("dtn queue without service exited %d, want %d (precondition)", code, ExitPrecond)
+	// Empty queue on a fresh state dir: exit 0, not a precondition.
+	if code := Execute([]string{"dtn", "queue"}); code != ExitOK {
+		t.Fatalf("dtn queue on empty store exited %d, want %d", code, ExitOK)
 	}
-	if code := Execute([]string{"dtn", "flush"}); code != ExitPrecond {
-		t.Fatalf("dtn flush without service exited %d, want %d (precondition)", code, ExitPrecond)
+	if code := Execute([]string{"dtn", "flush"}); code != ExitOK {
+		t.Fatalf("dtn flush on empty store exited %d, want %d", code, ExitOK)
+	}
+	// Enqueue in mixed priority order, then check the queue report.
+	if code := Execute([]string{"dtn", "enqueue", "--destination", "ngpfi://node-42/inbox", "--priority", "bulk", "--payload", "one"}); code != ExitOK {
+		t.Fatalf("dtn enqueue bulk exited %d", code)
+	}
+	if code := Execute([]string{"dtn", "enqueue", "--destination", "ngpfi://node-42/inbox", "--priority", "interactive", "--payload", "two"}); code != ExitOK {
+		t.Fatalf("dtn enqueue interactive exited %d", code)
+	}
+	if code := Execute([]string{"--json", "dtn", "queue"}); code != ExitOK {
+		t.Fatalf("dtn queue --json exited %d", code)
+	}
+	// Flush delivers both, interactive first (delivery log order).
+	if code := Execute([]string{"dtn", "flush"}); code != ExitOK {
+		t.Fatalf("dtn flush exited %d", code)
+	}
+	if code := Execute([]string{"dtn", "queue"}); code != ExitOK {
+		t.Fatalf("dtn queue after flush exited %d", code)
+	}
+	// Validation: unknown priority, missing destination, missing payload.
+	if code := Execute([]string{"dtn", "enqueue", "--destination", "x", "--priority", "urgent", "--payload", "y"}); code != ExitValidation {
+		t.Fatalf("dtn enqueue bad priority exited %d, want %d", code, ExitValidation)
+	}
+	if code := Execute([]string{"dtn", "enqueue", "--payload", "y"}); code != ExitValidation {
+		t.Fatalf("dtn enqueue no destination exited %d, want %d", code, ExitValidation)
+	}
+	if code := Execute([]string{"dtn", "enqueue", "--destination", "x"}); code != ExitValidation {
+		t.Fatalf("dtn enqueue no payload exited %d, want %d", code, ExitValidation)
 	}
 }
 
@@ -306,16 +337,42 @@ func TestDoctorRuns(t *testing.T) {
 	}
 }
 
+// Phase 4 (ADR-021): deadmesh serve refuses outside P4 (exit 3);
+// the --activate-deadmesh path is real — with a daemon-managed
+// bridge already active it returns at once instead of serving in the
+// foreground.
 func TestDTNAndDeadmeshPreconditions(t *testing.T) {
-	t.Setenv("NGPFI_STATE_DIR", t.TempDir())
+	dir := t.TempDir()
+	t.Setenv("NGPFI_STATE_DIR", dir)
 	if code := Execute([]string{"dtn"}); code != ExitGeneric {
 		t.Fatalf("bare dtn exited %d, want %d", code, ExitGeneric)
 	}
 	if code := Execute([]string{"dtn", "bogus"}); code != ExitGeneric {
 		t.Fatalf("dtn bogus exited %d, want %d", code, ExitGeneric)
 	}
-	if code := Execute([]string{"uplink", "failover", "p4", "--activate-deadmesh"}); code != ExitPrecond {
-		t.Fatalf("deadmesh activation exited %d, want %d (Phase 4)", code, ExitPrecond)
+	// deadmesh serve with no failover state at all: refused (exit 3).
+	if code := Execute([]string{"deadmesh", "serve"}); code != ExitPrecond {
+		t.Fatalf("deadmesh serve with no state exited %d, want %d (precondition)", code, ExitPrecond)
+	}
+	// deadmesh serve while the active tier is P1: refused (exit 3).
+	if code := Execute([]string{"uplink", "failover", "p1"}); code != ExitOK {
+		t.Fatalf("uplink failover p1 exited %d", code)
+	}
+	if code := Execute([]string{"deadmesh", "serve"}); code != ExitPrecond {
+		t.Fatalf("deadmesh serve on P1 exited %d, want %d (precondition)", code, ExitPrecond)
+	}
+	// deadmesh status with no bridge: inactive, exit 0.
+	if code := Execute([]string{"deadmesh", "status"}); code != ExitOK {
+		t.Fatalf("deadmesh status exited %d", code)
+	}
+	// --activate-deadmesh pins P4; a daemon-managed bridge already
+	// active (pre-written state) makes it return at once.
+	if err := os.WriteFile(filepath.Join(dir, "deadmesh-state.json"),
+		[]byte(`{"listening":"127.0.0.1:1080","active":true,"active_tier":"P4"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := Execute([]string{"uplink", "failover", "p4", "--activate-deadmesh"}); code != ExitOK {
+		t.Fatalf("deadmesh activation exited %d, want %d", code, ExitOK)
 	}
 }
 

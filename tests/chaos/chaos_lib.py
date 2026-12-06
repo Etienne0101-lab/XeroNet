@@ -70,14 +70,44 @@ class ChaosEnv:
         # allowed for debugging, but two runs on one port is a
         # collision, not a feature — see _free_port.
         self.port = port if port is not None else _free_port()
+        # Phase 4: the daemon's /metrics and deadmesh bridge also get
+        # ephemeral loopback ports (never the 9100/1080 defaults, so a
+        # chaos run can never collide with a live daemon — or with
+        # node_exporter on 9100).
+        self.metrics_port = _free_port()
+        self.deadmesh_port = _free_port()
         self.tmp = tempfile.mkdtemp(prefix="ngpfi-chaos-")
         self.state_dir = os.path.join(self.tmp, "state")
         os.makedirs(self.state_dir)
         self.injector_proc = None
         self.daemon_proc = None
         self.daemon_log = None
+        # Extra env for the daemon (e.g. NGPFI_DTN_HOOK). Set before
+        # start(); restart_daemon() reuses it.
+        self.extra_env = {}
 
     # --- lifecycle ---
+
+    def start_daemon(self):
+        """Start (or restart) the daemon against the same state dir,
+        injector, and ephemeral ports. Used by start() and by the
+        Phase 4 reboot test (kill -9 + restart with the queue intact)."""
+        self.daemon_log = open(os.path.join(self.tmp, "daemon.log"), "w")
+        env = dict(os.environ)
+        env.update(self.extra_env)
+        self.daemon_proc = subprocess.Popen(
+            [NGPFI, "daemon", "--config", CONFIG,
+             "--prober", "sim", "--routing", "sim",
+             "--probe-interval", "1",
+             "--fault-injector", f"http://127.0.0.1:{self.port}",
+             "--metrics-addr", f"127.0.0.1:{self.metrics_port}",
+             "--deadmesh-listen", f"127.0.0.1:{self.deadmesh_port}",
+             "--state-dir", self.state_dir],
+            stdout=self.daemon_log, stderr=subprocess.STDOUT, env=env)
+        # The daemon must be alive and writing state.
+        self.wait_for(lambda: os.path.exists(self.probe_state_path()),
+                      timeout=10, desc="daemon writes probe-state.json")
+        check("daemon alive", self.daemon_proc.poll() is None)
 
     def start(self):
         inj_log = open(os.path.join(self.tmp, "injector.log"), "w")
@@ -100,18 +130,22 @@ class ChaosEnv:
                 if time.time() > deadline:
                     raise CheckFailed("fault injector did not start")
                 time.sleep(0.2)
-        self.daemon_log = open(os.path.join(self.tmp, "daemon.log"), "w")
-        self.daemon_proc = subprocess.Popen(
-            [NGPFI, "daemon", "--config", CONFIG,
-             "--prober", "sim", "--routing", "sim",
-             "--probe-interval", "1",
-             "--fault-injector", f"http://127.0.0.1:{self.port}",
-             "--state-dir", self.state_dir],
-            stdout=self.daemon_log, stderr=subprocess.STDOUT)
-        # The daemon must be alive and writing state.
-        self.wait_for(lambda: os.path.exists(self.probe_state_path()),
-                      timeout=10, desc="daemon writes probe-state.json")
-        check("daemon alive", self.daemon_proc.poll() is None)
+        self.start_daemon()
+
+    def kill9_daemon(self):
+        """Hard-kill the daemon (SIGKILL, no cleanup) — the Phase 4
+        reboot test's simulated power loss. The queue must survive."""
+        if self.daemon_proc is not None and self.daemon_proc.poll() is None:
+            self.daemon_proc.kill()
+            self.daemon_proc.wait(timeout=5)
+        if self.daemon_log is not None:
+            self.daemon_log.close()
+            self.daemon_log = None
+
+    def restart_daemon(self):
+        """Restart the daemon after a kill -9 (same state dir, same
+        ports, same env). The DTN store replays the WAL on open."""
+        self.start_daemon()
 
     def stop(self):
         for proc in (self.daemon_proc, self.injector_proc):
@@ -170,6 +204,55 @@ class ChaosEnv:
 
     def dtn_enabled(self):
         return os.path.exists(os.path.join(self.state_dir, "dtn-enabled"))
+
+    # --- Phase 4: DTN queue, deliveries, metrics, deadmesh ---
+
+    def dtn_queue(self):
+        """The DTN queue snapshot (dtn-queue.json); missing = empty."""
+        p = os.path.join(self.state_dir, "dtn-queue.json")
+        if not os.path.exists(p):
+            return {"bundles": []}
+        with open(p) as f:
+            return json.load(f)
+
+    def dtn_depth(self):
+        return len(self.dtn_queue().get("bundles", []))
+
+    def deliveries(self):
+        """The DTN delivery audit log, in flush order."""
+        p = os.path.join(self.state_dir, "dtn-deliveries.jsonl")
+        if not os.path.exists(p):
+            return []
+        out = []
+        with open(p) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    out.append(json.loads(line))
+        return out
+
+    def metrics_text(self):
+        """GET /metrics from the daemon (ephemeral port)."""
+        url = f"http://127.0.0.1:{self.metrics_port}/metrics"
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return r.read().decode()
+
+    def deadmesh_state(self):
+        """deadmesh-state.json; missing = inactive ({})."""
+        p = os.path.join(self.state_dir, "deadmesh-state.json")
+        if not os.path.exists(p):
+            return {}
+        with open(p) as f:
+            return json.load(f)
+
+    def tcp_connectable(self, addr, timeout=2):
+        """True when a TCP connect to host:port succeeds."""
+        host, port = addr.rsplit(":", 1)
+        try:
+            with socket.create_connection((host, int(port)), timeout=timeout):
+                return True
+        except OSError:
+            return False
 
     def events(self):
         path = os.path.join(self.state_dir, "ngpfi.log")

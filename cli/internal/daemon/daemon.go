@@ -6,6 +6,12 @@
 // switch, DTN flag, structured event log. The state machine itself does
 // no I/O; this loop is the only place side effects happen.
 //
+// Phase 4 (ADR-019/021/022): the daemon also owns the DTN queue
+// service (flush on uplink-up, on a timer, or on the flush-requested
+// marker), the deadmesh SOCKS5 bridge (started on dtn-enabled, drained
+// and stopped on dtn-disabled — never while P1–P3 are healthy), the
+// DTN hook script, and the /metrics endpoint.
+//
 // State files (all under the state dir, default ~/.local/state/ngpfi):
 //
 //	failover-state.json  the machine state (also written by `uplink failover`)
@@ -14,6 +20,12 @@
 //	portal-attestations.json operator portal clearances (CLI-written, daemon-merged)
 //	routing-model.json   written by the sim routing driver (the switch record)
 //	dtn-enabled          marker file, present exactly while on P4 (R5)
+//	dtn-queue.json       DTN bundle snapshot (Phase 4 store; see cli/internal/dtn)
+//	dtn/wal.log          DTN append-only WAL (crash recovery)
+//	dtn-deliveries.jsonl DTN delivery audit log
+//	dtn-flush-requested  marker file: flush the queue now (hook / operator)
+//	metrics-addr         actual address the /metrics endpoint bound to
+//	deadmesh-state.json  deadmesh bridge state (listening, active, tier)
 //	ngpfi.log            structured JSON event log (read by `ngpfi logs`)
 //
 // The daemon never invents a probe result: a probe error counts as a
@@ -29,11 +41,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
 	"ngpfi/cli/internal/config"
+	"ngpfi/cli/internal/deadmesh"
+	"ngpfi/cli/internal/dtn"
 	"ngpfi/cli/internal/failover"
 	"ngpfi/cli/internal/optimizer"
 	"ngpfi/cli/internal/prober"
@@ -53,6 +70,24 @@ type Config struct {
 	TierInterfaces map[failover.Tier]string
 	MaxCycles      int // 0 = run until ctx is done (chaos tests set a cap)
 	Logger         *log.Logger
+	// Phase 4 (ADR-019/021/022).
+	MetricsAddr     string        // "" = metrics disabled; cmdDaemon defaults this to 127.0.0.1:9100; "127.0.0.1:0" = ephemeral port (tests)
+	DeadmeshListen  string        // "" = 127.0.0.1:1080 default
+	DTNFlushInterval time.Duration // 0 = 60s default
+	HookScript      string        // "" = NGPFI_DTN_HOOK, then /usr/local/lib/ngpfi/dtn-hook.sh, then inline fallback
+}
+
+// services is the Phase 4 service set the daemon owns: the DTN store +
+// flush scheduler, the deadmesh bridge, and the resolved hook script.
+// A nil store means the DTN store could not be opened (logged at
+// startup); DTN actions then no-op with a warning and the failover
+// loop keeps running — the uplink plane must never die with the queue.
+type services struct {
+	store  *dtn.Store
+	flush  *dtn.Service
+	bridge *deadmesh.Server
+	hook   string
+	lg     *log.Logger
 }
 
 // TierProbe is one tier's probe state in probe-state.json.
@@ -155,6 +190,36 @@ func Run(ctx context.Context, cfg Config) error {
 		lg.Printf("WARNING: cannot reconcile DTN marker: %v", err)
 	}
 
+	// --- Phase 4 services: DTN store, /metrics, deadmesh bridge ---
+	svc := &services{lg: lg, hook: resolveHook(cfg)}
+	if st, err := dtn.Open(cfg.StateDir); err != nil {
+		lg.Printf("WARNING: DTN store unavailable (%v) — DTN actions disabled, failover continues", err)
+	} else {
+		svc.store = st
+		interval := cfg.DTNFlushInterval
+		if interval <= 0 {
+			interval = 60 * time.Second
+		}
+		svc.flush = dtn.NewService(st, &dtn.SinkTransport{StateDir: cfg.StateDir}, interval)
+		if stats, err := st.Stats(); err != nil {
+			lg.Printf("WARNING: cannot read DTN queue stats: %v", err)
+		} else {
+			lg.Printf("DTN store open: %d bundle(s) queued (interactive %d, bulk %d, background %d)",
+				stats.Total, stats.Depth[dtn.PriorityInteractive], stats.Depth[dtn.PriorityBulk], stats.Depth[dtn.PriorityBackground])
+		}
+	}
+	metricsSrv := startMetrics(cfg, lg, svc)
+	if metricsSrv != nil {
+		defer metricsSrv.Close()
+	}
+	// Reconcile the deadmesh bridge with the loaded state: a rebooted
+	// daemon on P4 must re-assert the bridge, just as it re-asserts
+	// the route. On P1–P3 the bridge stays down (ADR-021).
+	if state.DTNEnabled {
+		svc.startBridge(cfg, "P4")
+	}
+	defer svc.stopBridge()
+
 	p1Source := "depin"
 	p1Score := 0.0
 	wifiID := ""
@@ -188,7 +253,7 @@ func Run(ctx context.Context, cfg Config) error {
 
 		// Tick first: reap an expired override before picking a path.
 		state, actions := failover.Transition(state, failover.Event{Kind: failover.Tick, At: now})
-		applyActions(ctx, cfg, lg, &state, actions, switchIfaces(cfg, depCfg, wlanIface, p1Source))
+		applyActions(ctx, cfg, lg, &state, actions, switchIfaces(cfg, depCfg, wlanIface, p1Source), svc)
 
 		// --- optimizer: scan, rank, select, attach, pick P1 source ---
 		if optimizerEnabled {
@@ -245,7 +310,21 @@ func Run(ctx context.Context, cfg Config) error {
 			state, acts = failover.Transition(state, failover.Event{Kind: kind, Tier: tier, At: res.At})
 			actions = append(actions, acts...)
 		}
-		applyActions(ctx, cfg, lg, &state, actions, switchIfaces(cfg, depCfg, wlanIface, p1Source))
+		applyActions(ctx, cfg, lg, &state, actions, switchIfaces(cfg, depCfg, wlanIface, p1Source), svc)
+
+		// --- Phase 4 DTN flush tick: timer / flush-requested marker ---
+		// (never on P4; the service enforces that itself). A flush
+		// here is a timer flush after uplink-up; the immediate flush
+		// on leaving P4 happens in applyActions (ActionDTNDisabled).
+		if svc.flush != nil {
+			if flushed, err := svc.flush.Tick(ctx, fmt.Sprintf("P%d", int(state.Active))); err != nil {
+				lg.Printf("WARNING: DTN flush tick failed: %v", err)
+			} else if len(flushed) > 0 {
+				lg.Printf("DTN flush tick: delivered %d bundle(s)", len(flushed))
+				appendEvent(cfg.StateDir, eventLog{TS: time.Now().UTC().Format(time.RFC3339), Layer: "l5-dtn",
+					Event: "dtn-flush", Detail: fmt.Sprintf("delivered %d bundle(s)", len(flushed)), Transitions: state.Transitions})
+			}
+		}
 
 		// --- persist ---
 		if err := saveFailoverState(cfg.StateDir, &state); err != nil {
@@ -333,7 +412,12 @@ func optimizeCycle(ctx context.Context, cfg Config, lg *log.Logger, depCfg *conf
 
 // applyActions performs the side effects the state machine returned:
 // routing switches, the DTN flag, and the structured event log.
-func applyActions(ctx context.Context, cfg Config, lg *log.Logger, state *failover.State, actions []failover.Action, ifaces map[failover.Tier]string) {
+//
+// Phase 4 (ADR-019/021): dtn-enabled also runs the p4-enter hook and
+// starts the deadmesh bridge; dtn-disabled runs the uplink-up hook,
+// flushes the queue now (at-least-once, through the sink transport),
+// runs the p4-leave hook, and stops (drains) the bridge.
+func applyActions(ctx context.Context, cfg Config, lg *log.Logger, state *failover.State, actions []failover.Action, ifaces map[failover.Tier]string, svc *services) {
 	for _, a := range actions {
 		switch a.Kind {
 		case failover.ActionSwitchTo:
@@ -347,14 +431,152 @@ func applyActions(ctx context.Context, cfg Config, lg *log.Logger, state *failov
 			if err := setDTNMarker(cfg.StateDir, true); err != nil {
 				lg.Printf("WARNING: cannot set DTN marker: %v", err)
 			}
+			svc.runHook(cfg.StateDir, "p4-enter")
+			svc.startBridge(cfg, "P4")
 		case failover.ActionDTNDisabled:
 			if err := setDTNMarker(cfg.StateDir, false); err != nil {
 				lg.Printf("WARNING: cannot clear DTN marker: %v", err)
 			}
+			// uplink-up hook first (it drops the flush-requested
+			// marker), then flush immediately — the queue must drain
+			// as soon as the IP uplink is back, not at the next timer
+			// tick.
+			svc.runHook(cfg.StateDir, "uplink-up")
+			if svc.flush != nil {
+				if flushed, err := svc.flush.FlushNow(ctx); err != nil {
+					lg.Printf("WARNING: DTN flush on uplink-up failed (%v) — %d bundle(s) delivered before the failure; the rest stay queued", err, len(flushed))
+				} else if len(flushed) > 0 {
+					lg.Printf("DTN flush on uplink-up: delivered %d bundle(s)", len(flushed))
+					appendEvent(cfg.StateDir, eventLog{TS: time.Now().UTC().Format(time.RFC3339), Layer: "l5-dtn",
+						Event: "dtn-flush", Detail: fmt.Sprintf("delivered %d bundle(s) on uplink-up", len(flushed)), Transitions: state.Transitions})
+				}
+			}
+			svc.runHook(cfg.StateDir, "p4-leave")
+			svc.stopBridge()
 		}
 		appendEvent(cfg.StateDir, eventLog{TS: time.Now().UTC().Format(time.RFC3339), Layer: "l4-uplink",
 			Event: a.Kind, Tier: tierLabel(a.Tier), Detail: a.Detail, Transitions: state.Transitions})
 	}
+}
+
+// resolveHook picks the DTN hook script: NGPFI_DTN_HOOK env, then the
+// Config field, then the installer path /usr/local/lib/ngpfi/dtn-hook.sh
+// (when it exists and is executable). "" means the inline file-op
+// fallback (logged once at startup).
+func resolveHook(cfg Config) string {
+	if v := os.Getenv("NGPFI_DTN_HOOK"); v != "" {
+		return v
+	}
+	if cfg.HookScript != "" {
+		return cfg.HookScript
+	}
+	const installed = "/usr/local/lib/ngpfi/dtn-hook.sh"
+	if fi, err := os.Stat(installed); err == nil && fi.Mode()&0o111 != 0 {
+		return installed
+	}
+	return ""
+}
+
+// runHook runs the hook script for one event, or the inline file-op
+// fallback (same semantics as layers/l5-overlay/dtn/dtn-hook.sh) when
+// no script resolved. A hook failure is logged, never fatal: the
+// marker/queue state is the source of truth, the hook is a signal.
+func (s *services) runHook(stateDir, event string) {
+	if s == nil {
+		return
+	}
+	if s.hook != "" {
+		cmd := exec.Command(s.hook, event, "--state-dir", stateDir)
+		cmd.Env = append(os.Environ(), "NGPFI_STATE_DIR="+stateDir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			s.lg.Printf("WARNING: DTN hook %s failed (%v): %s", event, err, string(out))
+		}
+		return
+	}
+	s.lg.Printf("WARNING: no DTN hook script found (set NGPFI_DTN_HOOK or install /usr/local/lib/ngpfi/dtn-hook.sh) — inline file-op fallback for %s", event)
+	switch event {
+	case "p4-enter":
+		p := filepath.Join(stateDir, "dtn-queue.json")
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			_ = os.WriteFile(p, []byte("{\"bundles\":[]}\n"), 0o644)
+		}
+	case "uplink-up":
+		_ = os.WriteFile(filepath.Join(stateDir, "dtn-flush-requested"), []byte{}, 0o644)
+	case "p4-leave":
+		_ = os.Remove(filepath.Join(stateDir, "dtn-flush-requested"))
+	}
+}
+
+// startBridge starts the deadmesh bridge for tier P4 (no-op when one
+// is already running). A bind failure is logged, never fatal.
+func (s *services) startBridge(cfg Config, tier string) {
+	if s == nil || s.bridge != nil {
+		return
+	}
+	listen := cfg.DeadmeshListen
+	if listen == "" {
+		listen = "127.0.0.1:1080"
+	}
+	br, err := deadmesh.Start(deadmesh.Config{Listen: listen, StateDir: cfg.StateDir}, tier)
+	if err != nil {
+		s.lg.Printf("WARNING: deadmesh bridge failed to start (%v) — DTN queue still works, SOCKS5 bridge unavailable", err)
+		return
+	}
+	s.bridge = br
+	s.lg.Printf("deadmesh bridge listening on %s (active tier P4 only)", br.Addr())
+}
+
+// stopBridge drains and stops the bridge (no-op when none running).
+func (s *services) stopBridge() {
+	if s == nil || s.bridge == nil {
+		return
+	}
+	s.bridge.Stop()
+	s.bridge = nil
+	s.lg.Printf("deadmesh bridge stopped (drained)")
+}
+
+// startMetrics serves GET /metrics on loopback (ADR-022). The address
+// comes from cfg.MetricsAddr; "" disables the endpoint (the default
+// 127.0.0.1:9100 — the address rendered prometheus.yml scrapes — is
+// set by cmdDaemon, not here, so a Config built without the field
+// gets no metrics server). Callers that need an ephemeral port pass
+// "127.0.0.1:0". The actual bound address is written to
+// <state-dir>/metrics-addr. A bind failure is logged, never fatal.
+func startMetrics(cfg Config, lg *log.Logger, svc *services) *http.Server {
+	addr := cfg.MetricsAddr
+	if addr == "" {
+		return nil
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		lg.Printf("WARNING: /metrics endpoint failed to bind %s (%v) — metrics unavailable", addr, err)
+		return nil
+	}
+	actual := ln.Addr().String()
+	if err := os.WriteFile(filepath.Join(cfg.StateDir, "metrics-addr"), []byte(actual+"\n"), 0o644); err != nil {
+		lg.Printf("WARNING: cannot write metrics-addr: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil || svc.store == nil {
+			http.Error(w, "dtn store unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		text, err := svc.store.MetricsText()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		_, _ = w.Write([]byte(text))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	lg.Printf("/metrics listening on %s", actual)
+	return srv
 }
 
 func tierLabel(t failover.Tier) string {

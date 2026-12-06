@@ -1,24 +1,29 @@
 # Chaos tests — NGP-FI
 
-> **Status: Phase 3 — built and gated.** Chaos tests drive the REAL
+> **Status: Phase 4 — built and gated.** Chaos tests drive the REAL
 > `ngpfi daemon` (sim prober + sim routing, 1 s probe interval)
 > against the REAL fault injector, and the REAL mesh sim for mesh
 > chaos. No `t.Skip` anywhere in this repo for security or chaos
 > tests, per spec §11. A missing chaos test is a missing gate, not
 > a passed one.
 
-Run: `make chaos` (fast tests, ~2 minutes) or `make soak` (30-minute
+Run: `make chaos` (fast tests, ~2-3 minutes) or `make soak` (30-minute
 soak, ~31 minutes wall-clock — do not shorten it).
 
 ## Harness
 
-`chaos_lib.py` — `ChaosEnv`: starts the injector (port 18902) + the
-daemon against `config/examples/nyc-wifi-gateway.yaml`, polls the
+`chaos_lib.py` — `ChaosEnv`: starts the injector (ephemeral port) +
+the daemon against `config/examples/nyc-wifi-gateway.yaml`, polls the
 daemon's state files (`probe-state.json`, `optimizer-state.json`,
-`routing-model.json`, `ngpfi.log`, `dtn-enabled`), and provides
-`wait_for` / `wait_active` with deadlines. Every check prints
+`routing-model.json`, `ngpfi.log`, `dtn-enabled`, `dtn-queue.json`,
+`dtn-deliveries.jsonl`, `deadmesh-state.json`, `/metrics`), and
+provides `wait_for` / `wait_active` with deadlines. Every check prints
 `[PASS]`/`[FAIL]` with its detail; the script exits 0 only when all
-checks pass.
+checks pass. Phase 4 additions: ephemeral `/metrics` and deadmesh
+ports (never the 9100/1080 defaults), `extra_env` for the daemon
+(e.g. `NGPFI_DTN_HOOK`), `kill9_daemon()` / `restart_daemon()`
+(hard-reboot simulation), and `dtn_queue()` / `deliveries()` /
+`metrics_text()` / `deadmesh_state()` / `tcp_connectable()`.
 
 ## Cases
 
@@ -63,7 +68,22 @@ checks pass.
    prints `[MEASURED]` against the 10 s G5 target (reported honestly,
    not claimed here — G5 re-verifies in Phase 5), asserts promotion
    is bounded (< 30 s), then preempt on MASTER return.
+6. `chaos/dtn-deadmesh` (`tests/chaos/dtn-deadmesh.py`, Gate G4) —
+   DTN queue + deadmesh bridge against the real daemon and the real
+   DTN hook script: deadmesh inactive on P1 (no state, nothing
+   listening); three bundles enqueued by hand; all uplinks down →
+   P4 (marker + bridge active on its ephemeral port, SOCKS5 greeting
+   answered, a real CONNECT relays an HTTP request to the injector);
+   one more bundle enqueued on P4; /metrics depth by class; uplinks
+   restored → P1, queue flushes in priority order (interactive FIFO,
+   then bulk, then background), bridge drained and stopped, marker
+   gone, `flushed_total 4`.
+7. `chaos/dtn-reboot` (`tests/chaos/dtn-reboot.py`, Gate G4) —
+   reboot survival for real: three bundles enqueued, daemon killed
+   with SIGKILL (no cleanup), queue verified intact from disk alone
+   (ids/priorities/seq + payload files), daemon restarted against
+   the same state dir (WAL replay, recovered depth), `dtn flush`
+   delivers all three in priority order. Evidence is committed as
+   `tests/chaos/dtn-reboot-<timestamp>.md`.
 
 ## Planned (later phases)
-
-6. `chaos/reboot-mid-queue` — hard-reboot the gateway with a non-empty DTN queue; assert bundles survive and flush in order (Phase 4).

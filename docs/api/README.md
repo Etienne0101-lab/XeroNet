@@ -31,7 +31,7 @@
 | POST | `/api/v1/services/{name}/stop` | `ngpfi services stop` |
 | GET | `/api/v1/logs?layer=L4` | `ngpfi logs` |
 | GET | `/api/v1/doctor` | `ngpfi doctor` |
-| GET | `/metrics` | Prometheus exposition format |
+| GET | `/metrics` | Prometheus exposition format — **live since Phase 4** (daemon, loopback, default `127.0.0.1:9100`; DTN queue depth + oldest age + enqueued/flushed counters). The REST endpoints above are still Phase 5. |
 
 ## OpenAPI spec
 

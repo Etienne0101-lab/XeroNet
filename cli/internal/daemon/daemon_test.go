@@ -5,12 +5,16 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"ngpfi/cli/internal/deadmesh"
+	"ngpfi/cli/internal/dtn"
 	"ngpfi/cli/internal/failover"
 	"ngpfi/cli/internal/optimizer"
 	"ngpfi/cli/internal/prober"
@@ -256,8 +260,180 @@ func TestDaemonDTNMarkerOnP4(t *testing.T) {
 	}
 }
 
-// Optimizer: a high-scoring NYC Mesh network wins P1 from healthy
-// DePIN; a portal-present network never does.
+// Phase 4 (ADR-019/021/022): DTN flush + deadmesh lifecycle through a
+// real P4 entry and recovery, driven by the scripted prober at 10 ms
+// intervals. Bundles are enqueued while the daemon is on P4 (from a
+// second store handle, as the CLI would); on recovery to P1 the
+// daemon flushes them in priority order, drains and stops the bridge,
+// and the /metrics endpoint reports the depths and counters.
+func TestDaemonDTNFlushAndDeadmesh(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := testConfig(t, dir, gwConfig)
+	// 30 cycles: P1 up 0-2, down 3-16, up 17-29; P2 up 0-5, down 6-29;
+	// P3 up 0-8, down 9-29; P4 always up. P4 entry at cycle 11,
+	// recovery to P1 at cycle 21 (5 consecutive P1 OKs).
+	p1 := append(append([]bool{true, true, true},
+		make([]bool, 14)...), // false x14 (cycles 3-16)
+		[]bool{true, true, true, true, true, true, true, true, true, true, true, true, true}...)
+	p2 := append([]bool{true, true, true, true, true, true}, make([]bool, 24)...)
+	p3 := append([]bool{true, true, true, true, true, true, true, true, true}, make([]bool, 21)...)
+	script := map[failover.Tier][]bool{
+		failover.P1: p1,
+		failover.P2: p2,
+		failover.P3: p3,
+		failover.P4: {true},
+	}
+	p := &scriptedProber{script: script}
+	rt := &routing.ModelDriver{StateDir: dir}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			StateDir: dir, ConfigPath: cfgPath,
+			ProbeInterval: 10 * time.Millisecond,
+			// 300 cycles: the daemon must still be alive (and its
+			// /metrics endpoint up) while the test polls for the
+			// flush. The 30-entry scripts repeat their last value
+			// after cycle 29, so the daemon stays on P1.
+			Prober:        p, Routing: rt, MaxCycles: 300,
+			Logger:          log.New(io.Discard, "", 0),
+			MetricsAddr:     "127.0.0.1:0",
+			DeadmeshListen:  "127.0.0.1:0",
+			DTNFlushInterval: 60 * time.Second,
+		})
+	}()
+
+	// Wait for P4 entry (dtn-enabled marker).
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "dtn-enabled")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for dtn-enabled (P4 entry)")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// The deadmesh bridge must be up while on P4 (ephemeral port).
+	dstate, err := deadmesh.ReadState(dir)
+	if err != nil || !dstate.Active || dstate.ActiveTier != "P4" || dstate.Listening == "" {
+		t.Fatalf("deadmesh state on P4 = %+v, err %v", dstate, err)
+	}
+	if conn, err := net.DialTimeout("tcp", dstate.Listening, 2*time.Second); err != nil {
+		t.Fatalf("deadmesh bridge %s not connectable: %v", dstate.Listening, err)
+	} else {
+		// SOCKS5 greeting must get a no-auth reply.
+		_, _ = conn.Write([]byte{0x05, 0x01, 0x00})
+		resp := make([]byte, 2)
+		if _, err := io.ReadFull(conn, resp); err != nil || resp[0] != 0x05 || resp[1] != 0x00 {
+			t.Fatalf("deadmesh greeting reply = %v, err %v", resp, err)
+		}
+		_ = conn.Close()
+	}
+	// /metrics must be up (ephemeral port in metrics-addr).
+	metricsAddr := ""
+	for i := 0; i < 40; i++ {
+		if raw, err := os.ReadFile(filepath.Join(dir, "metrics-addr")); err == nil {
+			metricsAddr = strings.TrimSpace(string(raw))
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if metricsAddr == "" {
+		t.Fatal("metrics-addr not written")
+	}
+	metrics := func() string {
+		resp, err := http.Get("http://" + metricsAddr + "/metrics")
+		if err != nil {
+			t.Fatalf("GET /metrics failed: %v", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return string(body)
+	}
+	// Enqueue three bundles while on P4 (CLI-style, second handle).
+	cliStore, err := dtn.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cliStore.Enqueue("ngpfi://node-42/inbox", dtn.PriorityBulk, []byte("bulk-one")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cliStore.Enqueue("ngpfi://node-42/inbox", dtn.PriorityBackground, []byte("bg-one")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cliStore.Enqueue("ngpfi://node-42/inbox", dtn.PriorityInteractive, []byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	m := metrics()
+	for _, want := range []string{
+		`dtn_queue_depth{class="interactive"} 1`,
+		`dtn_queue_depth{class="bulk"} 1`,
+		`dtn_queue_depth{class="background"} 1`,
+		"dtn_bundles_enqueued_total 3",
+	} {
+		if !strings.Contains(m, want) {
+			t.Fatalf("/metrics missing %q:\n%s", want, m)
+		}
+	}
+
+	// Poll /metrics (while the daemon is still alive) until the
+	// flush lands: flushed_total 3 proves the recovery flush ran.
+	flushed := false
+	for i := 0; i < 100; i++ {
+		if strings.Contains(metrics(), "dtn_bundles_flushed_total 3") {
+			flushed = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !flushed {
+		t.Fatalf("/metrics never reported flushed_total 3 (last body):\n%s", metrics())
+	}
+
+	// Wait for the daemon to finish (recovery + flush + stop).
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("daemon Run failed: %v", err)
+		}
+	case <-time.After(25 * time.Second):
+		t.Fatal("daemon did not finish")
+	}
+	// P4 left: marker gone, bridge drained and inactive, queue empty,
+	// all three bundles delivered in priority order.
+	if _, err := os.Stat(filepath.Join(dir, "dtn-enabled")); !os.IsNotExist(err) {
+		t.Error("dtn-enabled marker still present after recovery")
+	}
+	dstate, err = deadmesh.ReadState(dir)
+	if err != nil || dstate.Active {
+		t.Errorf("deadmesh state after recovery = %+v, err %v (want inactive)", dstate, err)
+	}
+	st, err := dtn.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := st.List()
+	if err != nil || len(list) != 0 {
+		t.Fatalf("queue after recovery = %v, err %v (want empty)", list, err)
+	}
+	dels, err := st.Deliveries()
+	if err != nil || len(dels) != 3 {
+		t.Fatalf("deliveries = %v, err %v (want 3)", dels, err)
+	}
+	// Flush order: interactive (b-000003), bulk (b-000001), background (b-000002).
+	wantOrder := []string{"b-000003", "b-000001", "b-000002"}
+	for i, id := range wantOrder {
+		if dels[i].ID != id {
+			t.Errorf("delivery[%d] = %s, want %s (full: %v)", i, dels[i].ID, id, dels)
+		}
+	}
+	ps := readProbeState(t, dir)
+	if ps.Active != "P1" || ps.DTNEnabled {
+		t.Fatalf("expected P1 + DTN off after recovery, got %+v", ps)
+	}
+}
 func TestDaemonOptimizerWinsP1(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := testConfig(t, dir, gwConfigOptimizer)

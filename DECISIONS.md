@@ -475,3 +475,113 @@ new ADR that names the old one.
   all nodes and evidence kept on failure), `tests/e2e/reticulum_node.py`
   (`--loglevel`, default 4), `installers/install-mbn.sh` step 9,
   `sim/mesh-simulator/lora_bridge.py` `_write_stats`.
+
+## ADR-019 — DTN store: WAL + snapshot + payload files, fsync on every record, at-least-once delivery (Phase 4)
+
+- **Status:** Accepted (Phase 4)
+- **Context:** The DTN queue must survive a hard reboot (kill -9) with
+  bundles intact, and the daemon and the CLI are separate processes
+  that both read and write the queue — neither may trust in-memory
+  state. The Phase 3 contract (`dtn-queue.json`, `{bundles: [...]}`)
+  already exists as the hook-visible snapshot; the Phase 4 store must
+  keep it loadable by old readers while adding priority and ordering.
+- **Decision:** Layout under the state dir: `dtn/wal.log` (append-only
+  JSON-lines, fsync on every record) + `dtn/payloads/<id>.bin`
+  (opaque payload, one file per bundle) + `dtn/lock` (flock) +
+  `dtn-queue.json` (snapshot in the Phase 3 format extended with
+  `priority`/`seq`; old readers ignore unknown fields) +
+  `dtn-deliveries.jsonl` (audit log). Enqueue write order: payload
+  (tmp + rename + fsync file + fsync dir) → WAL append + fsync →
+  snapshot rewrite. Every operation reloads from disk under the flock.
+  Replay stops at the first malformed WAL line and truncates there
+  (torn tail from kill -9); no WAL → the snapshot loads via
+  `overlay.ValidateDTNQueue` (a Phase 3 `{"bundles":[]}` loads empty;
+  a missing priority reads as `bulk`). Orphan payload files (crash
+  between payload write and WAL record) are reaped on Open.
+  Compaction past 512 WAL lines rewrites the WAL as one snapshot
+  record. Delivery is at-least-once: Send first, then the dequeue
+  record + fsync. A crash between Send and the record can re-deliver
+  one bundle after restart; recording dequeue before Send could
+  silently lose one, which is worse. IDs are `b-%06d` from a store
+  sequence; flush is strict priority (interactive > bulk >
+  background) with FIFO within a class by `seq`, and stops at the
+  first transport error.
+- **Consequence:** `cli/internal/dtn` (`dtn.go` + `dtn_test.go`);
+  `dtn queue` on a missing store is an empty queue (exit 0), a
+  corrupt snapshot with no WAL is exit 1; `dtn enqueue` outside P4
+  is allowed by design (operator/test path).
+
+## ADR-020 — BPv7 subset: what Phase 4 implements and what it defers (Phase 4)
+
+- **Status:** Accepted (Phase 4)
+- **Context:** The master prompt asks for a "DTN Bundle Protocol v7
+  queue service". Implementing the full BPv7 wire protocol (CBOR
+  encoding, custody transfer, fragmentation, expiry, Reticulum/LoRa
+  carriage) in Phase 4 would be a from-scratch DTN stack — exactly
+  what the spec forbids for Reticulum/BATMAN-adv/Meshtastic. The
+  queue, scheduling, and persistence are the Phase 4 deliverable; the
+  wire is a seam.
+- **Decision:** Implemented and claimed as done: bundle model,
+  persistent queue, priority scheduling, flush ordering, delivery
+  log, metrics. Deferred and never claimed as done: CBOR wire
+  encoding, custody transfer, fragmentation/reassembly, bundle
+  expiry, Reticulum/LoRa carriage, automatic capture of failed IP
+  traffic. The `Transport` interface + `SinkTransport` (records the
+  handoff to the restored IP uplink in the delivery log) is the seam
+  the wire transport plugs into without touching the queue,
+  scheduler, or CLI. No payload format is invented: a bundle is
+  opaque bytes + destination + priority class.
+- **Consequence:** `dtn.Transport` / `dtn.SinkTransport`;
+  `docs/operations-runbook.md` and the DTN README state the subset
+  plainly; `overlay.DTNBundle` gains `priority`/`seq` and
+  `ValidateDTNQueue` validates priority + duplicate ids.
+
+## ADR-021 — Deadmesh SOCKS5 bridge: P4-only, daemon-managed, drained on stop (Phase 4)
+
+- **Status:** Accepted (Phase 4)
+- **Context:** R5 requires the deadmesh bridge installed but INACTIVE
+  until P4, never the default path while P1–P3 are healthy, and
+  drained on deactivation. A bridge that could run on a healthy tier
+  would silently bypass the failover policy and the firewall posture
+  (default-deny) the whole platform is built on.
+- **Decision:** Minimal RFC 1928 SOCKS5, no-auth, CONNECT-only (other
+  commands → 0x07; UDP ASSOCIATE → 0x07), ATYP 0x01/0x03/0x04, 10 s
+  dial timeout. Policy is enforced in code, not just in docs:
+  `deadmesh.Start` returns `ErrNotP4` unless the caller says the
+  active tier is P4, and `ngpfi deadmesh serve` refuses (exit 3)
+  unless `failover-state.json` says P4. The daemon starts the bridge
+  on `dtn-enabled` and stops it (5 s drain, then force-close) on
+  `dtn-disabled`; the bridge's own state file (`deadmesh-state.json`
+  + `deadmesh.lock`) records listening address, active flag, tier.
+  `uplink failover p4 --activate-deadmesh` pins P4, polls ≤ 10 s for
+  the daemon-managed bridge, and only serves in the foreground when
+  no daemon manages it (the unit file's Restart=always covers that
+  case). The dialer is pluggable (default direct dial); a mesh
+  transport binding is a Phase 5 seam.
+- **Consequence:** `cli/internal/deadmesh` (`deadmesh.go` +
+  `deadmesh_test.go`); `cli` gains `deadmesh status|serve` and the
+  real `--activate-deadmesh` path; `install-gateway.sh` step 8 notes
+  the units are real but never enabled by hand.
+
+## ADR-022 — Daemon /metrics endpoint on loopback, counters derived at scrape time (Phase 4)
+
+- **Status:** Accepted (Phase 4)
+- **Context:** Gate G4 needs Prometheus metrics for DTN queue depth
+  and oldest-bundle age, and Phase 5 dashboards will scrape them.
+  A second persisted counter file would be one more thing to keep
+  consistent across the daemon/CLI crash boundary.
+- **Decision:** The daemon serves `GET /metrics` on loopback only,
+  default `127.0.0.1:9100` (the address rendered `prometheus.yml`
+  already scrapes), configurable via `--metrics-addr` /
+  `NGPFI_METRICS_ADDR`, empty disables it; the actual bound address
+  is written to `<state-dir>/metrics-addr` (so tests and chaos runs
+  can use ephemeral ports). Gauges: `dtn_queue_depth{class}` +
+  `dtn_oldest_bundle_age_seconds`; counters `dtn_bundles_enqueued_total`
+  / `dtn_bundles_flushed_total` are derived at scrape time from the
+  WAL enqueue records and the delivery log — no extra persisted
+  state, so a crash cannot desync them. A bind failure is logged,
+  never fatal (the failover loop must not die with the metrics
+  endpoint). The Phase 5 REST API is untouched.
+- **Consequence:** `daemon.startMetrics` + `dtn.Store.MetricsText`;
+  `docs/api/README.md` documents `/metrics` as live and the REST API
+  as still Phase 5.

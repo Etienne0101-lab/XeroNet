@@ -2,4 +2,4 @@
 package version
 
 // Version is the CLI version string (default: development build).
-var Version = "0.4.0-phase3-dev"
+var Version = "0.5.0-phase4-dev"
