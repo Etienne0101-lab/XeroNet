@@ -6,20 +6,30 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"ngpfi/cli/internal/apply"
 	"ngpfi/cli/internal/config"
+	"ngpfi/cli/internal/daemon"
 	"ngpfi/cli/internal/doctor"
 	"ngpfi/cli/internal/failover"
+	"ngpfi/cli/internal/mesh"
+	"ngpfi/cli/internal/optimizer"
+	"ngpfi/cli/internal/prober"
 	"ngpfi/cli/internal/render"
+	"ngpfi/cli/internal/routing"
 	"ngpfi/cli/internal/version"
 	"ngpfi/config/examples"
 )
@@ -49,6 +59,12 @@ type options struct {
 	Target    string // render target: openwrt | opnsense
 	Daemon    bool
 	ActivateD bool // --activate-deadmesh (internal, used by the deadmesh unit)
+	// Daemon options (Phase 2).
+	Prober        string // sim | real (default real; NGPFI_PROBER)
+	Routing       string // sim | ip (default ip; NGPFI_ROUTING)
+	ProbeInterval int    // seconds; 0 = config default (30s)
+	FaultInjector string // sim backend URL (NGPFI_FAULT_INJECTOR)
+	MaxCycles     int    // daemon cycle cap; 0 = run until stopped (test/chaos only)
 }
 
 // Execute runs the CLI; args excludes the program name.
@@ -83,6 +99,10 @@ func Execute(args []string) int {
 		return cmdHealth(opts)
 	case "uplink":
 		return cmdUplink(opts, rest)
+	case "optimizer":
+		return cmdOptimizer(opts, rest)
+	case "daemon":
+		return cmdDaemon(opts)
 	case "mesh":
 		return cmdMesh(opts, rest)
 	case "dtn":
@@ -136,6 +156,44 @@ func parseArgs(args []string) (options, []string, error) {
 			opts.Daemon = true
 		case a == "--activate-deadmesh":
 			opts.ActivateD = true
+		case a == "--prober" || strings.HasPrefix(a, "--prober="):
+			v, err := takeValue("--prober")
+			if err != nil {
+				return opts, nil, err
+			}
+			opts.Prober = v
+		case a == "--routing" || strings.HasPrefix(a, "--routing="):
+			v, err := takeValue("--routing")
+			if err != nil {
+				return opts, nil, err
+			}
+			opts.Routing = v
+		case a == "--probe-interval" || strings.HasPrefix(a, "--probe-interval="):
+			v, err := takeValue("--probe-interval")
+			if err != nil {
+				return opts, nil, err
+			}
+			var n int
+			if _, err := fmt.Sscanf(v, "%d", &n); err != nil || n <= 0 {
+				return opts, nil, fmt.Errorf("--probe-interval requires a positive number of seconds")
+			}
+			opts.ProbeInterval = n
+		case a == "--fault-injector" || strings.HasPrefix(a, "--fault-injector="):
+			v, err := takeValue("--fault-injector")
+			if err != nil {
+				return opts, nil, err
+			}
+			opts.FaultInjector = v
+		case a == "--max-cycles" || strings.HasPrefix(a, "--max-cycles="):
+			v, err := takeValue("--max-cycles")
+			if err != nil {
+				return opts, nil, err
+			}
+			var n int
+			if _, err := fmt.Sscanf(v, "%d", &n); err != nil || n < 0 {
+				return opts, nil, fmt.Errorf("--max-cycles requires a non-negative number")
+			}
+			opts.MaxCycles = n
 		case a == "--config" || strings.HasPrefix(a, "--config="):
 			v, err := takeValue("--config")
 			if err != nil {
@@ -199,7 +257,17 @@ Commands:
   health                    aggregate node + uplink health
   uplink status             per-tier state, active path, latency
   uplink failover <tier>    force path (expires after 1h unless --sticky)
+  uplink status --daemon    run the health-probe daemon (same as daemon)
+  daemon                    run the uplink prober + optimizer daemon
+                            [--prober sim|real] [--routing sim|ip]
+                            [--probe-interval N] [--fault-injector URL]
+                            [--max-cycles N] (test/chaos only)
+  optimizer status          NYC Wi-Fi optimizer: candidates, scores, selection
+  optimizer portal-clear <network-id>
+                            record that the operator cleared a captive portal
   mesh peers                BATMAN-adv + Reticulum peer table
+                            (from mesh-peers.json / reticulum-peers.json,
+                            or live batctl o on real hardware)
   dtn queue                 depth, oldest bundle, next sync ETA
   dtn flush                 force sync attempt
   services list|start|stop  service plane control
@@ -308,8 +376,17 @@ func cmdValidate(opts options, rest []string) int {
 		}
 		return failJSON(opts, ExitGeneric, err.Error())
 	}
-	return emit(opts, ExitOK, "ok", map[string]interface{}{"nodes": len(cfg.Nodes), "path": rest[0]},
-		fmt.Sprintf("OK: %s is valid (%d node(s))", rest[0], len(cfg.Nodes)))
+	// Warnings never fail validation; they are printed so the operator
+	// sees them before deploying (e.g. portal auto-auth without a
+	// credentials secret file, ADR-012).
+	warns := config.Warnings(cfg)
+	data := map[string]interface{}{"nodes": len(cfg.Nodes), "path": rest[0]}
+	msg := fmt.Sprintf("OK: %s is valid (%d node(s))", rest[0], len(cfg.Nodes))
+	if len(warns) > 0 {
+		data["warnings"] = warns
+		msg += "\nwarnings:\n  - " + strings.Join(warns, "\n  - ")
+	}
+	return emit(opts, ExitOK, "ok", data, msg)
 }
 
 func cmdRender(opts options, rest []string) int {
@@ -563,13 +640,22 @@ func cmdUplink(opts options, rest []string) int {
 
 func cmdUplinkStatus(opts options) int {
 	if opts.Daemon {
-		return failJSON(opts, ExitPrecond, "uplink prober daemon loop lands in Phase 2 (health probes + state machine wiring)")
+		return cmdDaemon(opts)
 	}
+	// Live data comes from the daemon's state files (probe-state.json
+	// is authoritative; failover-state.json is the Phase 1 fallback).
+	ps, _ := loadProbeState(opts)
 	st, _ := loadFailoverState(opts)
 	tiers := []map[string]interface{}{}
 	for _, t := range failover.AllTiers {
 		health := "unknown"
-		if st != nil {
+		latency := -1
+		if ps != nil {
+			if tp, ok := ps.Tiers[fmt.Sprintf("P%d", int(t))]; ok {
+				health = tp.Health
+				latency = tp.LatencyMs
+			}
+		} else if st != nil {
 			switch st.Health[t] {
 			case failover.Up:
 				health = "up"
@@ -578,23 +664,99 @@ func cmdUplinkStatus(opts options) int {
 			}
 		}
 		tiers = append(tiers, map[string]interface{}{
-			"tier":   fmt.Sprintf("P%d", int(t)),
-			"name":   failover.TierNames[t],
-			"health": health,
+			"tier": fmt.Sprintf("P%d", int(t)), "name": failover.TierNames[t],
+			"health": health, "latency_ms": latency,
 		})
 	}
 	active := "P1"
 	dtn := false
-	if st != nil {
+	transitions := 0
+	p1Source := "depin"
+	var override interface{}
+	if ps != nil {
+		active, dtn, transitions, p1Source = ps.Active, ps.DTNEnabled, ps.Transitions, ps.P1Source
+		override = ps.Override
+	} else if st != nil {
 		active = fmt.Sprintf("P%d", int(st.Active))
 		dtn = st.DTNEnabled
+		transitions = st.Transitions
+		if st.Override != nil {
+			override = map[string]interface{}{"tier": fmt.Sprintf("P%d", int(st.Override.Tier)), "sticky": st.Override.Sticky, "expires_at": st.Override.ExpiresAt}
+		}
 	}
-	data := map[string]interface{}{"active": active, "tiers": tiers, "dtn_enabled": dtn, "state_persisted": st != nil}
-	if st == nil {
+	data := map[string]interface{}{
+		"active": active, "p1_source": p1Source, "tiers": tiers,
+		"dtn_enabled": dtn, "transitions": transitions, "override": override,
+		"state_persisted": st != nil, "daemon_state": ps != nil,
+	}
+	if opt, err := loadOptimizerState(opts); err == nil && opt != nil {
+		data["optimizer"] = map[string]interface{}{
+			"enabled": opt.Enabled, "selected": opt.Selected,
+			"selected_ssid": opt.SelectedSSID, "decision": opt.Decision,
+			"portal_action_required": opt.PortalAction,
+		}
+	}
+	if ps == nil && st == nil {
 		return emit(opts, ExitDegraded, "degraded", data,
 			"degraded: no gateway uplink state yet — run on a provisioned gateway (Phase 2 daemon) or force a path with `ngpfi uplink failover <tier>`")
 	}
-	return emit(opts, ExitOK, "ok", data, fmt.Sprintf("active uplink: %s (DTN %v)", active, dtn))
+	msg := fmt.Sprintf("active uplink: %s (via %s, DTN %v, %d transition(s))", active, p1Source, dtn, transitions)
+	if ps == nil {
+		msg += " — no daemon probe state yet (run `ngpfi daemon` for live per-tier latency)"
+	}
+	if opt, err := loadOptimizerState(opts); err == nil && opt != nil && opt.Selected != "" {
+		msg += fmt.Sprintf("\n  optimizer: %s (score %.1f)", opt.SelectedSSID, selectedScore(opt))
+	}
+	if opt, err := loadOptimizerState(opts); err == nil && opt != nil && opt.PortalAction != nil {
+		msg += fmt.Sprintf("\n  portal action required: %s — %s", opt.PortalAction.SSID, opt.PortalAction.Action)
+	}
+	return emit(opts, ExitOK, "ok", data, msg)
+}
+
+func selectedScore(opt *optimizer.State) float64 {
+	for _, c := range opt.Candidates {
+		if c.ID == opt.Selected {
+			return c.Score
+		}
+	}
+	return 0
+}
+
+// probe-state.json as written by the daemon.
+type probeStateFile struct {
+	Active      string      `json:"active"`
+	P1Source    string      `json:"p1_source"`
+	Transitions int         `json:"transitions"`
+	DTNEnabled  bool        `json:"dtn_enabled"`
+	Override    interface{} `json:"override,omitempty"`
+	Tiers       map[string]struct {
+		Health    string `json:"health"`
+		LatencyMs int    `json:"latency_ms"`
+	} `json:"tiers"`
+}
+
+func loadProbeState(opts options) (*probeStateFile, error) {
+	data, err := os.ReadFile(filepath.Join(stateDir(opts), "probe-state.json"))
+	if err != nil {
+		return nil, err
+	}
+	var ps probeStateFile
+	if err := json.Unmarshal(data, &ps); err != nil {
+		return nil, err
+	}
+	return &ps, nil
+}
+
+func loadOptimizerState(opts options) (*optimizer.State, error) {
+	data, err := os.ReadFile(filepath.Join(stateDir(opts), "optimizer-state.json"))
+	if err != nil {
+		return nil, err
+	}
+	var st optimizer.State
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
 }
 
 func cmdUplinkFailover(opts options, rest []string) int {
@@ -631,7 +793,248 @@ func cmdUplinkFailover(opts options, rest []string) int {
 	} else {
 		detail += " — override expires in 1h"
 	}
+	detail += " (the daemon applies it within one probe interval)"
+	appendDaemonEvent(opts, "override-set", tier, detail)
 	return emit(opts, ExitOK, "ok", map[string]interface{}{"active": fmt.Sprintf("P%d", int(next.Active)), "dtn_enabled": next.DTNEnabled, "actions": actions}, detail)
+}
+
+// appendDaemonEvent appends one structured event to ngpfi.log so a
+// manual override shows up in the same log stream as daemon events.
+func appendDaemonEvent(opts options, event string, tier failover.Tier, detail string) {
+	line, err := json.Marshal(map[string]interface{}{
+		"ts": time.Now().UTC().Format(time.RFC3339), "layer": "l4-uplink",
+		"event": event, "tier": fmt.Sprintf("P%d", int(tier)), "detail": detail,
+	})
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(filepath.Join(stateDir(opts), "ngpfi.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(line, '\n'))
+}
+
+// cmdDaemon runs the uplink health-probe + optimizer daemon (Phase 2).
+// Flags: --prober sim|real, --routing sim|ip, --probe-interval N,
+// --fault-injector URL, --max-cycles N (test/chaos only), --config,
+// --state-dir. Env fallbacks: NGPFI_PROBER, NGPFI_ROUTING,
+// NGPFI_FAULT_INJECTOR, NGPFI_PROBE_INTERVAL_S.
+func cmdDaemon(opts options) int {
+	proberName := opts.Prober
+	if proberName == "" {
+		proberName = os.Getenv("NGPFI_PROBER")
+	}
+	if proberName == "" {
+		proberName = "real"
+	}
+	routingName := opts.Routing
+	if routingName == "" {
+		routingName = os.Getenv("NGPFI_ROUTING")
+	}
+	if routingName == "" {
+		routingName = "ip"
+	}
+	injector := opts.FaultInjector
+	if injector == "" {
+		injector = os.Getenv("NGPFI_FAULT_INJECTOR")
+	}
+	if injector == "" {
+		injector = "http://127.0.0.1:8901"
+	}
+	interval := time.Duration(0)
+	if opts.ProbeInterval > 0 {
+		interval = time.Duration(opts.ProbeInterval) * time.Second
+	} else if env := os.Getenv("NGPFI_PROBE_INTERVAL_S"); env != "" {
+		var n int
+		if _, err := fmt.Sscanf(env, "%d", &n); err == nil && n > 0 {
+			interval = time.Duration(n) * time.Second
+		}
+	}
+
+	cfgPath := opts.Config
+	if cfgPath == "" {
+		cfgPath = defaultConfigPath(opts)
+	}
+	// The optimizer scanner is built only when the config enables it.
+	var scanner optimizer.Scanner
+	if cfgPath != "" {
+		if cfg, _, err := config.Load(cfgPath); err == nil && cfg.Uplink.Optimizer != nil && cfg.Uplink.Optimizer.Enabled {
+			iface := cfg.Uplink.Optimizer.WiFiInterface
+			if iface == "" {
+				for _, n := range cfg.Nodes {
+					if w, ok := n.Interfaces["wlan"]; ok {
+						iface = w
+						break
+					}
+				}
+			}
+			if proberName == "sim" {
+				scanner = &optimizer.SimScanner{BaseURL: injector}
+			} else {
+				if iface == "" {
+					return failJSON(opts, ExitPrecond, "optimizer enabled but no Wi-Fi client interface found (set uplink.optimizer.wifi_interface or a gateway interfaces.wlan entry)")
+				}
+				scanner = &optimizer.IWScanner{Interface: iface}
+			}
+		}
+	}
+
+	var pr prober.Prober
+	switch proberName {
+	case "sim":
+		pr = &prober.SimProber{BaseURL: injector}
+	case "real":
+		rp := &prober.RealProber{}
+		if err := rp.CheckTools(); err != nil {
+			return failJSON(opts, ExitPrecond, fmt.Sprintf("real prober unavailable: %v", err))
+		}
+		pr = rp
+	default:
+		return failJSON(opts, ExitValidation, fmt.Sprintf("unknown prober %q (want sim|real)", proberName))
+	}
+
+	var rt routing.Driver
+	switch routingName {
+	case "sim":
+		rt = &routing.ModelDriver{StateDir: stateDir(opts)}
+	case "ip":
+		if os.Geteuid() != 0 {
+			fmt.Fprintln(os.Stderr, "ngpfi: WARNING: ip routing driver needs root (CAP_NET_ADMIN); route switches will fail and be logged — use --routing sim for testing, or run as root")
+		}
+		rt = &routing.IPDriver{}
+	default:
+		return failJSON(opts, ExitValidation, fmt.Sprintf("unknown routing driver %q (want sim|ip)", routingName))
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	lg := log.New(os.Stderr, "ngpfi-daemon: ", log.LstdFlags)
+	err := daemon.Run(ctx, daemon.Config{
+		StateDir:      stateDir(opts),
+		ConfigPath:    cfgPath,
+		ProbeInterval: interval,
+		Prober:        pr,
+		Scanner:       scanner,
+		Routing:       rt,
+		MaxCycles:     opts.MaxCycles,
+		Logger:        lg,
+	})
+	if err != nil {
+		return failJSON(opts, ExitGeneric, err.Error())
+	}
+	return ExitOK
+}
+
+// cmdOptimizer implements `ngpfi optimizer status|portal-clear`.
+func cmdOptimizer(opts options, rest []string) int {
+	if len(rest) < 1 {
+		return failJSON(opts, ExitGeneric, "usage: ngpfi optimizer status | ngpfi optimizer portal-clear <network-id>")
+	}
+	switch rest[0] {
+	case "status":
+		return cmdOptimizerStatus(opts)
+	case "portal-clear":
+		return cmdOptimizerPortalClear(opts, rest[1:])
+	default:
+		return failJSON(opts, ExitGeneric, fmt.Sprintf("unknown optimizer subcommand %q", rest[0]))
+	}
+}
+
+func cmdOptimizerStatus(opts options) int {
+	st, err := loadOptimizerState(opts)
+	if err != nil {
+		return emit(opts, ExitDegraded, "degraded", map[string]interface{}{"candidates": []interface{}{}},
+			"degraded: no optimizer state yet — the daemon has not run with the optimizer enabled (see `ngpfi daemon`, docs/deployment-guide.md)")
+	}
+	cands := make([]map[string]interface{}, 0, len(st.Candidates))
+	for _, c := range st.Candidates {
+		cands = append(cands, map[string]interface{}{
+			"id": c.ID, "ssid": c.SSID, "kind": string(c.Kind), "signal_dbm": c.SignalDBm,
+			"latency_ms": c.LatencyMs, "loss_pct": c.LossPct, "bandwidth_kbps": c.BandwidthKbps,
+			"portal": string(c.Portal), "score": c.Score, "eligible": c.Eligible, "reason": c.Reason,
+		})
+	}
+	data := map[string]interface{}{
+		"enabled": st.Enabled, "interface": st.Interface,
+		"selected": st.Selected, "selected_ssid": st.SelectedSSID,
+		"decision": st.Decision, "portal_action_required": st.PortalAction,
+		"candidates": cands, "updated_at": st.UpdatedAt,
+	}
+	if !opts.JSON {
+		var b strings.Builder
+		fmt.Fprintf(&b, "optimizer: %s (interface %s)\n", map[bool]string{true: "enabled", false: "disabled"}[st.Enabled], st.Interface)
+		if st.Selected != "" {
+			fmt.Fprintf(&b, "selected: %s\n", st.SelectedSSID)
+		}
+		fmt.Fprintf(&b, "decision: %s\n", st.Decision)
+		for _, c := range cands {
+			fmt.Fprintf(&b, "  %-28s %-8s %4d dBm %4d ms %5.1f%% loss %6d kbps portal=%-8s score %5.1f %s\n",
+				c["ssid"], c["kind"], c["signal_dbm"], c["latency_ms"], c["loss_pct"], c["bandwidth_kbps"], c["portal"], c["score"], map[bool]string{true: "eligible", false: "INELIGIBLE: " + c["reason"].(string)}[c["eligible"].(bool)])
+		}
+		if st.PortalAction != nil {
+			fmt.Fprintf(&b, "portal action required: %s — %s\n", st.PortalAction.SSID, st.PortalAction.Action)
+		}
+		fmt.Print(b.String())
+		return ExitOK
+	}
+	return emit(opts, ExitOK, "ok", data, "")
+}
+
+// cmdOptimizerPortalClear records that the operator completed a
+// captive-portal authentication for a network. Sim backend: clears the
+// modelled portal via the fault injector. Real backend: records the
+// operator's attestation; the daemon re-verifies with the HTTP 204
+// check before the network becomes eligible. Nothing is bypassed and
+// no credentials are involved.
+func cmdOptimizerPortalClear(opts options, rest []string) int {
+	if len(rest) < 1 {
+		return failJSON(opts, ExitGeneric, "usage: ngpfi optimizer portal-clear <network-id>")
+	}
+	id := rest[0]
+	injector := opts.FaultInjector
+	if injector == "" {
+		injector = os.Getenv("NGPFI_FAULT_INJECTOR")
+	}
+	proberName := opts.Prober
+	if proberName == "" {
+		proberName = os.Getenv("NGPFI_PROBER")
+	}
+	if injector != "" || proberName == "sim" {
+		if injector == "" {
+			injector = "http://127.0.0.1:8901"
+		}
+		sc := &optimizer.SimScanner{BaseURL: injector}
+		if err := sc.ClearPortal(context.Background(), id); err != nil {
+			return failJSON(opts, ExitGeneric, fmt.Sprintf("portal-clear failed: %v", err))
+		}
+	} else {
+		// Real backend: verify the portal is actually gone (204 check)
+		// before recording the attestation.
+		sc := &optimizer.IWScanner{}
+		if st, err := sc.PortalState(context.Background(), id); err != nil {
+			return failJSON(opts, ExitGeneric, fmt.Sprintf("portal check failed: %v", err))
+		} else if st == optimizer.PortalPresent {
+			return failJSON(opts, ExitPrecond, fmt.Sprintf("portal still present for %q — complete the authentication in a browser first, then re-run", id))
+		}
+	}
+	// Record the operator attestation in portal-attestations.json
+	// (audit trail; the daemon merges it into optimizer-state.json
+	// every cycle and re-verifies eligibility). It lives in its own
+	// file because the daemon rewrites optimizer-state.json each
+	// cycle — writing the attestation there would race with it.
+	atts := map[string]string{}
+	if data, err := os.ReadFile(filepath.Join(stateDir(opts), "portal-attestations.json")); err == nil {
+		_ = json.Unmarshal(data, &atts)
+	}
+	atts[id] = time.Now().UTC().Format(time.RFC3339)
+	data, _ := json.MarshalIndent(atts, "", "  ")
+	if err := os.MkdirAll(stateDir(opts), 0o755); err == nil {
+		_ = os.WriteFile(filepath.Join(stateDir(opts), "portal-attestations.json"), data, 0o644)
+	}
+	return emit(opts, ExitOK, "ok", map[string]interface{}{"network": id, "portal": "cleared"},
+		fmt.Sprintf("portal cleared for %s — the daemon re-verifies it on the next cycle; traffic routes only once it is eligible", id))
 }
 
 // NewFailoverState is the initial failover state (exported for tests).
@@ -672,17 +1075,48 @@ func cmdMesh(opts options, rest []string) int {
 	if len(rest) < 1 || rest[0] != "peers" {
 		return failJSON(opts, ExitGeneric, "usage: ngpfi mesh peers")
 	}
-	peersPath := filepath.Join(stateDir(opts), "mesh-peers.json")
-	data, err := os.ReadFile(peersPath)
+	// Real peer table (Phase 3, ADR-014): BATMAN-adv originators from
+	// mesh-peers.json (sim / mesh collector) or live `batctl o`, merged
+	// with Reticulum peers from reticulum-peers.json (RNS observer).
+	// Stale entries are pruned at read time on the OGM purge window.
+	st, err := mesh.Load(stateDir(opts))
 	if err != nil {
-		return emit(opts, ExitDegraded, "degraded", map[string]interface{}{"peers": []interface{}{}},
-			"degraded: no mesh peers known — run on a provisioned MBN (mesh + overlay land in Phase 3)")
+		if errors.Is(err, mesh.ErrNoMeshState) {
+			return emit(opts, ExitDegraded, "degraded", map[string]interface{}{"peers": []interface{}{}},
+				"degraded: "+err.Error())
+		}
+		return failJSON(opts, ExitGeneric, err.Error())
 	}
-	var peers interface{}
-	if err := json.Unmarshal(data, &peers); err != nil {
-		return failJSON(opts, ExitGeneric, fmt.Sprintf("corrupt mesh peers state: %v", err))
+	st.Prune(time.Now(), mesh.PurgeTimeout)
+	peers := st.Peers()
+	rows := make([]map[string]interface{}, 0, len(peers))
+	for _, p := range peers {
+		rows = append(rows, map[string]interface{}{
+			"node_id": p.NodeID, "transport": p.Transport, "next_hop": p.NextHop,
+			"tq": p.TQ, "hops": p.Hops, "direct": p.Direct,
+			"gateway_advertised": p.Gateway, "source": p.Source,
+			"last_seen": p.LastSeen.UTC().Format(time.RFC3339),
+		})
 	}
-	return emit(opts, ExitOK, "ok", map[string]interface{}{"peers": peers}, "mesh peers loaded")
+	data := map[string]interface{}{"observer": st.Observer, "peers": rows}
+	if !opts.JSON {
+		if len(rows) == 0 {
+			fmt.Println("mesh peers: none known (mesh up but no neighbours heard yet, or all peers pruned)")
+			return ExitOK
+		}
+		fmt.Printf("mesh peers (observer %s, %d peer(s)):\n", st.Observer, len(rows))
+		fmt.Printf("  %-22s %-8s %-22s %3s %4s %-6s %-10s %s\n", "node", "transport", "next-hop", "tq", "hops", "direct", "source", "gateway")
+		for _, p := range peers {
+			gw := ""
+			if p.Gateway {
+				gw = "advertised"
+			}
+			fmt.Printf("  %-22s %-8s %-22s %3d %4d %-6v %-10s %s\n",
+				p.NodeID, p.Transport, p.NextHop, p.TQ, p.Hops, p.Direct, p.Source, gw)
+		}
+		return ExitOK
+	}
+	return emit(opts, ExitOK, "ok", data, "")
 }
 
 func cmdDTN(opts options, rest []string) int {
@@ -754,10 +1188,10 @@ func cmdServices(opts options, rest []string) int {
 }
 
 func cmdLogs(opts options) int {
-	if opts.Follow {
-		return failJSON(opts, ExitPrecond, "log follow (-f) lands with the daemon log stream (Phase 2)")
-	}
 	logPath := filepath.Join(stateDir(opts), "ngpfi.log")
+	if opts.Follow {
+		return cmdLogsFollow(opts, logPath)
+	}
 	data, err := os.ReadFile(logPath)
 	if err != nil {
 		return emit(opts, ExitDegraded, "degraded", map[string]interface{}{"lines": []interface{}{}},
@@ -783,6 +1217,75 @@ func cmdLogs(opts options) int {
 		return ExitOK
 	}
 	return emit(opts, ExitOK, "ok", map[string]interface{}{"lines": lines}, "")
+}
+
+func cmdLogsFollow(opts options, logPath string) int {
+	// Print the tail, then stream appended lines until SIGINT.
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		return emit(opts, ExitDegraded, "degraded", map[string]interface{}{"lines": []interface{}{}},
+			"degraded: no logs yet (log file appears once a daemon runs)")
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if opts.Layer != "" {
+		lines = filterLogLines(lines, opts.Layer)
+	}
+	if len(lines) > 50 {
+		lines = lines[len(lines)-50:]
+	}
+	for _, l := range lines {
+		fmt.Println(l)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	offset := int64(len(data))
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ExitOK
+		case <-ticker.C:
+			f, err := os.Open(logPath)
+			if err != nil {
+				continue
+			}
+			info, err := f.Stat()
+			if err != nil {
+				f.Close()
+				continue
+			}
+			if info.Size() < offset {
+				offset = 0 // truncated/rotated
+			}
+			if info.Size() > offset {
+				buf := make([]byte, info.Size()-offset)
+				if _, err := f.ReadAt(buf, offset); err == nil {
+					for _, l := range strings.Split(strings.TrimRight(string(buf), "\n"), "\n") {
+						if l == "" {
+							continue
+						}
+						if opts.Layer != "" && !strings.Contains(l, "layer="+opts.Layer) && !strings.Contains(l, "["+opts.Layer+"]") {
+							continue
+						}
+						fmt.Println(l)
+					}
+					offset = info.Size()
+				}
+			}
+			f.Close()
+		}
+	}
+}
+
+func filterLogLines(lines []string, layer string) []string {
+	var out []string
+	for _, l := range lines {
+		if strings.Contains(l, "layer="+layer) || strings.Contains(l, "["+layer+"]") {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 func cmdDoctor(opts options) int {

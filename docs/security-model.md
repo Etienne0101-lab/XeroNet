@@ -9,9 +9,9 @@
 
 | Threat | Mitigation | Status |
 |---|---|---|
-| Passive interception | Reticulum E2E, forward secrecy | Phase 3/5 (overlay) |
-| Rogue mesh node | Cryptographic identity (Ed25519) | Phase 3 |
-| Public Wi-Fi upstream snooping | Reticulum + WireGuard tunnel | Phase 3/5 |
+| Passive interception | Reticulum E2E, forward secrecy | **Phase 3: built** (Reticulum overlay, real handshake tested); Phase 5 (controller) |
+| Rogue mesh node | Cryptographic identity (Ed25519) | **Phase 3: built** (`rnid -g` identity, 0600, never logged; `ngpfi mesh peers`) |
+| Public Wi-Fi upstream snooping | Reticulum + WireGuard tunnel | **Phase 3: built** (WireGuard/Tailscale/ZeroTier overlay); Phase 5 |
 | Port scan from Internet | Default-deny firewall; no inbound | **Phase 0: rendered + tested** |
 | Physical theft | Full-disk encryption; remote wipe | Operator procedure (Phase 1) |
 | DoS on gateway | Rate limits; connection tracking limits | Phase 1 |

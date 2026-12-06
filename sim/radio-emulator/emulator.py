@@ -12,6 +12,8 @@ Profiles:
   halow    2-10 Mbps,   5-20 ms,   0-2% loss   (802.11ah + BATMAN-adv hop)
   lora     ~1 kbps,     1-30 s,    5-20% loss  (SX1262 / Meshtastic flooding)
   cellular 5-50 Mbps,   30-80 ms,  0-1% loss   (NAT'd uplink, injectable outages)
+  nycmesh-wifi 10-50 Mbps, 10-40 ms, 0-3% loss (NYC Mesh node, Phase 2)
+  linknyc  5-20 Mbps,   20-60 ms,  0-2% loss   (LinkNYC kiosk, Phase 2)
 
 Usage:
   python3 emulator.py --self-test
@@ -28,6 +30,10 @@ PROFILES = {
     "halow": {"bandwidth_kbps": (2000, 10000), "latency_ms": (5, 20), "loss_pct": (0, 2)},
     "lora": {"bandwidth_kbps": (1, 1), "latency_ms": (1000, 30000), "loss_pct": (5, 20)},
     "cellular": {"bandwidth_kbps": (5000, 50000), "latency_ms": (30, 80), "loss_pct": (0, 1)},
+    # Phase 2: emulated NYC free Wi-Fi uplinks (ADR-012). Variable
+    # bandwidth/latency per the fault injector's per-network degrade.
+    "nycmesh-wifi": {"bandwidth_kbps": (10000, 50000), "latency_ms": (10, 40), "loss_pct": (0, 3)},
+    "linknyc": {"bandwidth_kbps": (5000, 20000), "latency_ms": (20, 60), "loss_pct": (0, 2)},
 }
 
 

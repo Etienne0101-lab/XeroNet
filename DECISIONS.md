@@ -187,40 +187,291 @@ new ADR that names the old one.
   does NOT prove split DNS — the skip is printed, not hidden. The
   gate evidence is the `make e2e` run on a host that has them.
 
-## ADR-012 — Optimizer subsystem (NYC free mesh Wi-Fi uplink) — Phase 2 intent
+## ADR-012 — Optimizer subsystem (NYC free mesh Wi-Fi uplink) — DECIDED (Phase 2)
 
-- **Status:** Proposed (Phase 1 stub — NOT a decision yet)
+- **Status:** Accepted (Phase 2 — supersedes the Phase 1 Proposed stub above)
 - **Context:** Stephen's scope addition (2026-12-05): NYC free mesh
   Wi-Fi — NYC Mesh community nodes (nycmesh.net) and NYC public free
   Wi-Fi such as LinkNYC kiosks — should be a first-class uplink source
   for the Gateway Node (and Edge Nodes with a Wi-Fi client interface).
-  Phase 1 keeps the gate small: only the Wi-Fi client interface
-  provisioning (optional `wlan` interface, disabled by default, no
-  credentials rendered) and this note.
-- **Intent (to be decided in Phase 2):** recommended tier placement is
-  P1-class alongside DePIN — a free community uplink, strict-priority
-  semantics preserved, hysteresis R4 still applies. The full Phase 2
-  work: discovery/attach as Wi-Fi client; captive-portal detection
-  with auth surfaced to the operator via CLI + web UI, NEVER bypassing
-  auth, never using/storing anyone else's credentials, never
-  hardcoding credentials; automated re-auth ONLY with
-  operator-supplied credentials via a secret file (never in config or
-  artifacts) and only where terms permit; probe/score/rank candidates
-  (signal, latency, loss, lightweight bandwidth probes) integrated
-  with the failover state machine; optimizer selection driving the
-  same policy-routing marks/tables and failover timings; sim harness
-  gains an emulated NYC Mesh Wi-Fi uplink (variable
-  bandwidth/latency, captive portal that must be cleared before
-  traffic flows, injectable outages) gated in Phase 2 chaos tests
-  (failover to AND from NYC Wi-Fi; portal-present-but-unauthenticated
-  MUST NOT route traffic; portal-cleared); legal guardrails (client
-  use per terms only, no resale, no unauthorized access;
-  `docs/legal-compliance.md` NYC Mesh / public Wi-Fi terms section;
-  `ngpfi validate` warns if portal auto-auth is configured without a
-  credentials secret file, fails on `resale: true` as already
-  specified); docs + final ADR for tier placement and portal policy;
-  troubleshooting entries; dashboard/alerts in Phase 5.
-- **Consequence:** Phase 1 ships the interface and nothing else. The
-  final tier-placement decision, portal policy, and all optimizer
-  behaviour belong to Phase 2 — this stub must not be read as approval
-  of any of them.
+- **Decision — tier placement:** NYC free mesh Wi-Fi is a **P1-class
+  source alongside DePIN**. The failover state machine keeps its four
+  tiers; P1 is Up when DePIN is up OR when an optimizer-selected NYC
+  Wi-Fi network is up and eligible. The optimizer picks which source
+  carries P1:
+  - The optimizer scores every discovered candidate 0–100 from signal
+    (30), latency (25), loss (15), usable bandwidth (30) — pure
+    function, `cli/internal/optimizer`.
+  - A candidate wins the P1 path when its score beats the DePIN
+    reference score (**70**), or whenever DePIN is Down and the
+    candidate is eligible. Source switches inside P1 are logged
+    (`p1-source-changed`) but are NOT failover transitions — no R2/R4
+    threshold was crossed, so the Transitions counter is untouched.
+  - Strict priority (R3) and hysteresis (R4) apply to the P1 tier as a
+    whole, unchanged: the machine still sees one P1 with one health.
+  - Eligibility floors: portal must not be present, signal >= -85 dBm,
+    usable bandwidth >= 256 kbps, network up. A down or portal-blocked
+    network scores 0 and is never selected.
+- **Decision — captive-portal policy:** a portal-present-but-
+  unauthenticated network NEVER carries traffic. The auth step is
+  surfaced to the operator (`ngpfi optimizer status`, the
+  `portal_action_required` field in optimizer-state.json for the
+  Phase 5 web UI). Authentication is never bypassed, nobody else's
+  credentials are used or stored, nothing is hardcoded. Automated
+  re-auth happens ONLY with operator-supplied credentials referenced
+  via a secret file (`uplink.optimizer.credentials_secret`, path only,
+  never a value in config or artifacts) and only where the network's
+  terms permit client use. `ngpfi validate` WARNS (does not fail)
+  when `portal_auto_auth` is set without a credentials secret file —
+  unless the config also declares resale, in which case the existing
+  resale rule fails validation outright.
+- **Decision — legal guardrails:** client use per each network's terms
+  only; no resale of the connection; no unauthorized access (see
+  `docs/legal-compliance.md`, NYC Mesh / public Wi-Fi section).
+- **Consequence:** `cli/internal/optimizer` (scoring, `iw` + sim
+  scanners, 204 portal check), `ngpfi optimizer status` /
+  `ngpfi optimizer portal-clear`, optimizer-state.json as the Phase 5
+  metrics hook, sim harness gains the emulated Wi-Fi uplink
+  (fault-injector `/wifi` endpoints, `nycmesh-wifi` / `linknyc`
+  emulator profiles, `sim/topology/nyc-wifi.yml`), and the chaos
+  suite gates failover to/from Wi-Fi and the portal gate. The Phase 1
+  Wi-Fi client interface (wlan, disabled by default) is now attached
+  by the optimizer when it selects a network.
+
+## ADR-013 — Failover daemon, probers, and routing drivers (Phase 2)
+
+- **Status:** Accepted (Phase 2)
+- **Context:** The Phase 0 state machine is pure; Phase 2 must wire it
+  to real probes and real routing without breaking its testability.
+  The sandbox cannot do ICMP (raw sockets blocked), netlink, or Wi-Fi
+  scans — but the gate still needs executable evidence.
+- **Decision:**
+  - One daemon (`ngpfi daemon`, unit `ngpfi-health-probe.service`):
+    a thin loop around `failover.Transition`. Each cycle it reloads
+    persisted state (so a CLI `uplink failover` is picked up live),
+    runs the optimizer pass, probes every tier, feeds results into
+    the machine, performs the returned actions, and persists state.
+  - Probers share one interface (`cli/internal/prober`): Real
+    (ping x2 anchors + curl HTTP 204 + dig; healthy at >= 2 of 4) and
+    Sim (fault-injector HTTP API). A probe error counts as a failed
+    probe — an unmeasurable tier cannot be trusted. The daemon fails
+    fast at startup when the real prober's tools are missing.
+  - Routing drivers share one interface (`cli/internal/routing`):
+    IP (`ip rule` fwmark -> table, installed once and idempotent;
+    `ip route replace default` in the main table AND the active
+    tier's table, gateway learned from the interface's own default
+    route, dev-only when there is none) and Model (writes
+    routing-model.json; the sim/sandbox evidence path).
+  - The rendered nftables ruleset does not mark packets, so the
+    fwmark rules alone do not move traffic — the default-route switch
+    is what moves it. That limitation is stated here, not hidden.
+  - P4 (deadmesh/LoRa) has no IP default route: SetActive installs
+    only the fwmark rule and records the switch; Internet traffic on
+    P4 goes through the DTN queue + deadmesh bridge (Phase 4).
+  - The DTN enable signal is a real, testable marker file
+    (`<state-dir>/dtn-enabled`, present exactly while on P4) plus the
+    `dtn_enabled` field in probe-state.json. The Phase 4 DTN daemon
+    watches the marker.
+  - Config `down_threshold`/`up_threshold` values that differ from
+    the machine constants (R2 = 3, R4 = 5) are warned about at
+    startup; the machine constants win. Making thresholds parameters
+    of the machine is a Phase 6 cleanup, not a silent Phase 2 change.
+- **Consequence:** `ngpfi uplink status` reads the daemon's
+  probe-state.json (live per-tier latency, P1 source, transitions);
+  `ngpfi logs -f` follows the daemon's structured event log;
+  chaos tests drive the sim prober/routing and assert transition
+  timings, not just final state. The 30-minute soak is the no-flap
+  evidence (Gate G2 c).
+
+## ADR-014 — Mesh + overlay integration (Phase 3)
+
+- **Status:** Accepted (Phase 3)
+- **Context:** Phase 3 must bring up the L1 mesh (HaLow + BATMAN-adv,
+  LoRa + Meshtastic + Reticulum) and the L5 overlay without
+  reimplementing any of the underlying systems, and prove the result
+  in the sim harness where no real radios exist.
+- **Decision:**
+  - BATMAN-adv is the L2 mesh. NGP-FI integrates it through its real
+    `batctl` command set and interface config — never a reimplemented
+    OGM router. The sim models the OGM exchange faithfully per
+    ADR-005 (originator table, TQ, purge timeout) and is the evidence
+    path for mesh formation, node removal, and radio-loss failover.
+  - Reticulum is the L5 overlay transport. Integrated through the
+    real RNS config file (`/etc/reticulum/config`), real identities
+    (`rnid -g`), and the real `rnsd` daemon — never reimplemented.
+    The node identity file (`security.reticulum.identity_path`,
+    default `/var/lib/ngpfi/reticulum`) is generated once on first
+    install, stored 0600, never logged — distinct from rnsd's
+    auto-managed transport identity under the config dir.
+  - Meshtastic channel config is rendered in the real export shape
+    (`channel_settings` + `lora_config`, LONG_FAST / US); the PSK is
+    never rendered — it lives in `/var/lib/ngpfi/secrets/meshtastic.psk`
+    (0600) and the installer substitutes it at install time.
+  - Gate advertisement: any MBN with an uplink advertises Internet
+    reachability to the mesh (`batctl gw_mode server`); without an
+    uplink it runs `gw_mode off`.
+  - LoRa is the fallback transport: a HaLow drop keeps the peer
+    visible over LoRa (slower, lower TQ). The sim and the handshake
+    test use the documented LoRa profile FLOOR (1 s latency, 5% loss,
+    1 kbps) — not the ceiling (up to 30 s), at which OGM purge windows
+    and a 3-packet handshake would take minutes. LoRa hops carry a
+    higher hop penalty (100 vs HaLow 30) so a LoRa path always scores
+    below the same-length HaLow path.
+  - `ngpfi mesh peers` merges the BATMAN-adv originator table
+    (`mesh-peers.json`) with the Reticulum peer table
+    (`reticulum-peers.json`), with `--json`, and converges after a
+    node removal.
+  - The emulator is interface-compatible by construction: the ONLY
+    hardware-dependent line in the rendered `reticulum.conf` is the
+    PipeInterface `command` (the serial device). Swapping the sim
+    bridge endpoint for the real serial bridge is a config change
+    only — proven by the adapter test (`tests/e2e/mesh-adapter.py`),
+    which parses the rendered config with RNS's own vendored
+    configobj, resolves every interface type to a real
+    `RNS.Interfaces` class, and builds real Meshtastic protobufs
+    from the rendered channel config.
+- **Consequence:** `cli/internal/mesh` (peer tables, prune, batctl
+  parsing), `cli/internal/render` mbn artifacts are now real configs,
+  `install-mbn.sh` is a full provisioner (HaLow/BATMAN-adv,
+  LoRa/Meshtastic, Reticulum + identity, rnsd unit, serial bridge),
+  the mesh sim (`sim/mesh-simulator/mesh_sim.py`) + LoRa bridge
+  (`lora_bridge.py`) + HA sim (`sim/ha-simulator/keepalived_sim.py`),
+  chaos tests for formation / node-kill / radio-loss
+  (`tests/chaos/mesh-chaos.py`), the real Reticulum handshake
+  (`tests/e2e/mesh-reticulum-handshake.py`), and the adapter test.
+  `batctl` itself is not installed in the sandbox, so the command-set
+  check is a structural grammar check — stated plainly, not dressed
+  up as a batctl run.
+
+## ADR-015 — Overlay VPN choices + DTN hooks (Phase 3)
+
+- **Status:** Accepted (Phase 3)
+- **Context:** The L5 overlay needs a remote-access VPN per segment
+  (raw WireGuard, Tailscale, or ZeroTier) and clean DTN hooks, with
+  no key material ever rendered and no paid dependency.
+- **Decision:**
+  - One overlay per node, selected by `security.wireguard_overlay`:
+    `tailscale`, `zerotier`, `raw`, or `none`. Rendered per gateway
+    node as `overlay/wg0.conf` (raw), `overlay/tailscale-up.sh`, or
+    `overlay/zerotier-join.sh`.
+  - No key material is ever rendered: WireGuard private keys are
+    `@WG_PRIVATE_KEY@` placeholders substituted at install time from
+    a 0600 secret file; Tailscale authkeys live in a 0600 secret file
+    referenced by `--authkey-file`; ZeroTier network ids are
+    `@ZEROTIER_NETWORK_ID@` placeholders (16 lowercase hex, validated
+    on render, install, and in the overlay package tests).
+  - Overlay /32s are carved from the top of the mesh /16
+    (`10.20.0.200/24`); node mesh IPs live at `.1`–`.10`, so there is
+    no collision. Gateway overlay IP = mesh base + 200 + node index.
+  - No paid dependency: Tailscale free tier or self-hosted headscale
+    (`--login-server`); ZeroTier free tier; raw WireGuard needs
+    nothing. Installers install + validate, never activate (ADR-010).
+  - DTN hooks (the daemon itself is Phase 4 — clean hooks only):
+    `p4-enter` → enable-queue, `uplink-up` → flush-queue,
+    `p4-leave` → disable-queue, on `dtn-queue.json`
+    (`{bundles: [{id, destination, bytes, queued_at}]}`). The hook
+    script `layers/l5-overlay/dtn/dtn-hook.sh` is file operations
+    only, idempotent, and safe to run today; the Phase 4 daemon will
+    call it on uplink transitions and honor the
+    `dtn-flush-requested` marker.
+- **Consequence:** `cli/internal/overlay` (WireGuard config +
+  validation, Tailscale up script, ZeroTier id validation + join
+  script, DTN hooks + queue validation), overlay installers under
+  `layers/l5-overlay/{wireguard,zerotier}/`, `install-gateway.sh`
+  step 10 (validates rendered overlay artifacts, prints operator
+  steps, never activates), and the DTN hook contract in
+  `layers/l5-overlay/dtn/hooks.md`.
+
+## ADR-016 — Gateway HA / VRRP promotion measurement (Phase 3)
+
+- **Status:** Accepted (Phase 3)
+- **Context:** The gateway-ha topology needs a standby promotion path
+  (VRRP/keepalived) that can be measured honestly in Phase 3, while
+  the 10 s promotion target is formally a G5 gate.
+- **Decision:**
+  - keepalived model per RFC 3768: MASTER advertises every
+    `advert_int`; BACKUP promotes after the master-down interval =
+    3×`advert_int` + skew, skew = (256−priority)/256 s; preempt on.
+    No `auth_pass` block — VRRP authentication is
+    plaintext-equivalent, so the election is protected by nftables
+    instead (ADR-010).
+  - With `advert_int` 1 s and BACKUP priority 90, the master-down
+    interval is ≈ 3.65 s and promotion lands at ≈ 3.7–4.7 s.
+  - Phase 3 measures the promotion wall-clock and reports it
+    honestly (`[MEASURED]` in `tests/chaos/ha-promotion.py`); it does
+    NOT claim G5. Above-target promotion is reported, not hidden,
+    and the test still passes on a bounded promotion (< 30 s) — the
+    G5 gate re-verifies the 10 s target in Phase 5.
+- **Consequence:** `sim/ha-simulator/keepalived_sim.py` (VRRP model +
+  HTTP API + self-test), `sim/topology/gateway-ha.yml` (virtual IP
+  10.20.0.1, VRID 51, gn-01 priority 100 MASTER, gn-02 priority 90
+  BACKUP), `layers/l2-router/gateway-ha/keepalived.conf.tmpl`, and
+  `tests/chaos/ha-promotion.py` (renders + structurally validates
+  keepalived.conf for both gateways, kills MASTER, measures promotion,
+  asserts preempt on return).
+
+## ADR-017 — LoRa bridge re-frames HDLC with an opening FLAG (Phase 3, gate fix)
+
+- **Status:** Accepted (Phase 3)
+- **Context:** The Gate G3 b handshake failed repeatedly: the RNS Link
+  established, but the responder never received the LRRTT packet that
+  activates its side of the link, so no echo ever round-tripped and
+  the initiator's link went stale and closed. Frame tracing showed the
+  hub forwarding every frame while the responder's RNS only ever saw
+  every other one.
+- **Decision:** The hub re-adds the opening FLAG when forwarding a
+  frame (FLAG + data + FLAG). RNS PipeInterface frames share one FLAG
+  byte between consecutive frames (the closing FLAG of frame N is the
+  opening FLAG of frame N+1), and the RNS HDLC decoder only buffers
+  bytes while it is inside a frame — it enters a frame on a FLAG and
+  delivers on the next FLAG. The hub splits the stream on FLAG bytes
+  and therefore forwards data + closing FLAG only; a frame arriving
+  without its own opening FLAG is silently dropped by the decoder, so
+  the receiver delivered frames 2, 4, 6… and dropped 1, 3, 5… — the
+  link request (frame 2) and the data packet (frame 4) arrived while
+  the LRRTT (frame 3) did not. The transit delay is still modelled on
+  the original frame length; the one re-added FLAG byte is framing
+  overhead, not modelled traffic.
+- **Consequence:** `sim/mesh-simulator/lora_bridge.py` `_pump`
+  sends `bytes([FLAG]) + frame`; the module docstring records the
+  shared-FLAG behaviour and the failure mode. The handshake then
+  passes (15 checks, echo RTT 6806.7 ms on the LoRa floor).
+
+## ADR-018 — Sim-only config substitution for the bat0 UDP interface; MBN unit rewrite idempotency (Phase 3, gate fixes)
+
+- **Status:** Accepted (Phase 3)
+- **Context:** Two further gate failures, both found by running the
+  real tests rather than by inspection. (a) RNS hard-exits (255) when
+  a configured interface's device does not exist: the rendered
+  `reticulum.conf` binds its Mesh UDP Interface to `bat0`, which only
+  exists after `mesh-up.sh` runs on real HaLow hardware, so no node
+  could even start in the sandbox. (b) `install-mbn.sh` step 9
+  rewrote the installed rnsd unit's ExecStart in place after copying
+  it, so every second run saw a difference (rendered
+  `/usr/local/bin/rnsd` vs installed `<venv>/rnsd`), backed the file
+  up to `.ngpfi-bak`, and rewrote it — the installer was not
+  idempotent when rnsd lives outside `/usr/local/bin`. A third latent
+  race in the bridge (`_write_stats` used one shared tmp name from
+  two pump threads) killed a pump thread with FileNotFoundError and
+  silently stopped traffic in one direction; it only showed at low
+  latency, where the threads collide.
+- **Decision:**
+  - The handshake test applies a second sim substitution alongside
+    the PipeInterface command (ADR-005): any interface whose `device`
+    does not exist on this host is set `enabled = no`. The rendered
+    config is unchanged and is used verbatim on real hardware; RNS
+    honours `enabled = no` (it only synthesises interfaces with
+    `enabled` true). The adapter test still proves the shipped config
+    parses under RNS.
+  - `install-mbn.sh` step 9 applies the ExecStart rewrite to a temp
+    copy and compares the FINAL bytes with `ngpfi_copy_if_changed`,
+    so a second run is a no-op.
+  - The bridge stats writer uses a per-thread tmp name
+    (`<stats>.<thread-id>.tmp`) in the same directory, keeping the
+    atomic replace.
+- **Consequence:** `tests/e2e/mesh-reticulum-handshake.py`
+  (two-substitution docstring + substitution loop + `-u` node
+  invocation so logs survive hard exits + failure logs printed for
+  all nodes and evidence kept on failure), `tests/e2e/reticulum_node.py`
+  (`--loglevel`, default 4), `installers/install-mbn.sh` step 9,
+  `sim/mesh-simulator/lora_bridge.py` `_write_stats`.

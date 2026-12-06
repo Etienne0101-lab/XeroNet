@@ -1,9 +1,13 @@
 package cli
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func repoRoot(t *testing.T) string {
@@ -129,14 +133,89 @@ func TestUplinkStatusDegradedWithoutState(t *testing.T) {
 	if code := Execute([]string{"uplink", "status"}); code != ExitDegraded {
 		t.Fatalf("uplink status without state exited %d, want %d", code, ExitDegraded)
 	}
-	if code := Execute([]string{"uplink", "status", "--daemon"}); code != ExitPrecond {
-		t.Fatalf("uplink status --daemon exited %d, want %d", code, ExitPrecond)
+	// Phase 2: `uplink status --daemon` IS the daemon now. With a bogus
+	// prober name it fails fast with a validation error; with the sim
+	// prober + a cycle cap it runs and exits 0 (the injector is down,
+	// so every probe fails — the daemon still completes).
+	if code := Execute([]string{"uplink", "status", "--daemon", "--prober", "bogus"}); code != ExitValidation {
+		t.Fatalf("uplink status --daemon --prober bogus exited %d, want %d", code, ExitValidation)
 	}
 	if code := Execute([]string{"uplink"}); code != ExitGeneric {
 		t.Fatalf("bare uplink exited %d, want %d", code, ExitGeneric)
 	}
 	if code := Execute([]string{"uplink", "bogus"}); code != ExitGeneric {
 		t.Fatalf("uplink bogus exited %d, want %d", code, ExitGeneric)
+	}
+}
+
+func TestDaemonOneCycleSim(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NGPFI_STATE_DIR", dir)
+	// 4 cycles at 1 s: every probe fails (no injector running), so
+	// after 3 consecutive failures (R2) all four tiers are Down and
+	// the machine lands on P4 with DTN enabled (R5).
+	if code := Execute([]string{"daemon", "--prober", "sim", "--routing", "sim",
+		"--probe-interval", "1", "--max-cycles", "4"}); code != ExitOK {
+		t.Fatalf("daemon sim run exited %d, want %d", code, ExitOK)
+	}
+	// The daemon wrote its state files even though every probe failed
+	// (no injector running): all four tiers down -> P4 + DTN.
+	data, err := os.ReadFile(filepath.Join(dir, "probe-state.json"))
+	if err != nil {
+		t.Fatalf("daemon did not write probe-state.json: %v", err)
+	}
+	var ps map[string]interface{}
+	if err := json.Unmarshal(data, &ps); err != nil {
+		t.Fatalf("probe-state.json corrupt: %v", err)
+	}
+	if ps["active"] != "P4" {
+		t.Fatalf("all probes failing should land on P4, got active=%v", ps["active"])
+	}
+	if ps["dtn_enabled"] != true {
+		t.Fatalf("P4 must enable DTN, got %+v", ps)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "dtn-enabled")); err != nil {
+		t.Fatalf("dtn-enabled marker missing: %v", err)
+	}
+	// And `uplink status` now reports the live state.
+	if code := Execute([]string{"--json", "uplink", "status"}); code != ExitOK {
+		t.Fatalf("uplink status after daemon run exited %d, want %d", code, ExitOK)
+	}
+}
+
+func TestOptimizerStatusDegradedWithoutState(t *testing.T) {
+	t.Setenv("NGPFI_STATE_DIR", t.TempDir())
+	if code := Execute([]string{"optimizer", "status"}); code != ExitDegraded {
+		t.Fatalf("optimizer status without state exited %d, want %d", code, ExitDegraded)
+	}
+	if code := Execute([]string{"optimizer"}); code != ExitGeneric {
+		t.Fatalf("bare optimizer exited %d, want %d", code, ExitGeneric)
+	}
+	if code := Execute([]string{"optimizer", "bogus"}); code != ExitGeneric {
+		t.Fatalf("optimizer bogus exited %d, want %d", code, ExitGeneric)
+	}
+	if code := Execute([]string{"optimizer", "portal-clear"}); code != ExitGeneric {
+		t.Fatalf("optimizer portal-clear without id exited %d, want %d", code, ExitGeneric)
+	}
+}
+
+func TestValidateWarningsViaCLI(t *testing.T) {
+	root := repoRoot(t)
+	// A config with portal_auto_auth and no secret must validate
+	// (exit 0) — the warning is advisory, not a failure.
+	base, err := os.ReadFile(filepath.Join(root, "config", "examples", "single-node.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := strings.Replace(string(base), "  providers:",
+		"  optimizer: {enabled: true, portal_auto_auth: true}\n  providers:", 1)
+	dir := t.TempDir()
+	p := filepath.Join(dir, "warn.yaml")
+	if err := os.WriteFile(p, []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := Execute([]string{"--json", "validate", p}); code != ExitOK {
+		t.Fatalf("validate with auto-auth warning exited %d, want %d (warnings never fail)", code, ExitOK)
 	}
 }
 
@@ -151,8 +230,10 @@ func TestMeshAndLogsDegradedWithoutState(t *testing.T) {
 	if code := Execute([]string{"logs"}); code != ExitDegraded {
 		t.Fatalf("logs without log file exited %d, want %d", code, ExitDegraded)
 	}
-	if code := Execute([]string{"logs", "-f"}); code != ExitPrecond {
-		t.Fatalf("logs -f exited %d, want %d", code, ExitPrecond)
+	// Phase 2: `logs -f` follows the daemon log stream; with no log
+	// file it is degraded (same as plain logs), not a precondition.
+	if code := Execute([]string{"logs", "-f"}); code != ExitDegraded {
+		t.Fatalf("logs -f without log file exited %d, want %d", code, ExitDegraded)
 	}
 }
 
@@ -316,8 +397,11 @@ func TestLogsMeshDTNWithStateFiles(t *testing.T) {
 	if code := Execute([]string{"--json", "logs", "--layer", "L5"}); code != ExitOK {
 		t.Fatalf("logs --json --layer L5 exited %d", code)
 	}
-	// Mesh peers present.
-	if err := os.WriteFile(filepath.Join(dir, "mesh-peers.json"), []byte(`[{"id":"mbn-01","link":"halow"}]`), 0o644); err != nil {
+	// Mesh peers present (Phase 3 state format, fresh timestamp so the
+	// peer survives the read-time purge).
+	now := time.Now().UTC().Format(time.RFC3339)
+	meshState := fmt.Sprintf(`{"observer":"mbn-01","updated_at":%q,"batman":[{"node_id":"mbn-02","transport":"halow","next_hop":"mbn-02","tq":255,"hops":0,"direct":true,"last_seen":%q}]}`, now, now)
+	if err := os.WriteFile(filepath.Join(dir, "mesh-peers.json"), []byte(meshState), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if code := Execute([]string{"mesh", "peers"}); code != ExitOK {

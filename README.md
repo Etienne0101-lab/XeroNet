@@ -10,13 +10,22 @@ deadmesh-over-LoRa and DTN async resilience — into one deployable system.
 Nothing here reimplements Reticulum, BATMAN-adv, Meshtastic, or DTN; NGP-FI
 integrates the real implementations behind a declarative config.
 
-> **Status: Phase 1 — gateway + edge.** The CLI, config schema +
-> validator, deterministic renderer, `doctor` preflight, failover state
-> machine, gateway/edge installers, L2 generators, L3 service plane,
-> split DNS, and `ngpfi apply` to real destinations exist and are
-> tested. Live failover daemon, mesh/overlay installers, DTN service,
-> and the controller plane land in Phases 2–5 behind their acceptance
-> gates. See `CHANGELOG.md` and `DECISIONS.md`.
+> **Status: Phase 3 — mesh + overlay.** The CLI, config schema +
+> validator, deterministic renderer, `doctor` preflight, failover
+> state machine, gateway/edge installers, L2 generators, L3 service
+> plane, split DNS, and `ngpfi apply` to real destinations exist and
+> are tested — plus, as of 0.3.0-phase2, the live failover daemon
+> (`ngpfi daemon`, probes every tier, switches the routing table,
+> DTN auto-enable on P4), `ngpfi uplink status` / `failover` live
+> paths, and the NYC free mesh Wi-Fi optimizer (P1-class source
+> alongside DePIN, captive-portal gated) — and, as of 0.4.0-phase3,
+> the HaLow + BATMAN-adv / LoRa + Meshtastic + Reticulum mesh (real
+> configs, real MBN installer, real Reticulum handshake across the
+> LoRa emulator, `ngpfi mesh peers`), the L5 overlay (Reticulum,
+> raw WireGuard, Tailscale, ZeroTier — config generators + installers,
+> DTN hooks only), and gateway-HA promotion measurement. The DTN
+> service and the controller plane land in Phases 4–5 behind their
+> acceptance gates. See `CHANGELOG.md` and `DECISIONS.md`.
 
 ## 60-second quickstart
 

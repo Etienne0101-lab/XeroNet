@@ -1,5 +1,5 @@
-# NGP-FI example: three-node mesh (Phase 1 mesh core)
-# Gateway + 2 mesh backbone nodes + 1 edge node.
+# NGP-FI example: three-node mesh (Phase 3 mesh core)
+# Gateway + 3 mesh backbone nodes + 1 edge node.
 version: 1
 network:
   mesh_subnet: 10.20.0.0/16
@@ -19,7 +19,15 @@ nodes:
     role: mesh_backbone
     hardware: rpi5
     radios: [halow, lora]
+    # mbn-01 carries its own DePIN uplink, so it advertises Internet
+    # reachability to the mesh (BATMAN-adv gw_mode server, ADR-014);
+    # mbn-02 has no uplink and does not advertise.
+    uplinks: [depin]
   - id: mbn-02
+    role: mesh_backbone
+    hardware: rpi5
+    radios: [halow, lora]
+  - id: mbn-03
     role: mesh_backbone
     hardware: rpi5
     radios: [halow, lora]

@@ -3,8 +3,8 @@
 # is a STUB: it only proves the topology shape (gateway sees a Wi-Fi
 # neighbour on wlan0) — the emulated NYC Mesh Wi-Fi uplink (variable
 # bandwidth/latency, captive portal that must be cleared before traffic
-# flows, injectable outages) lands in Phase 2 with the optimizer
-# (ADR-012). Do not read uplink behaviour off this stub.
+# flows, injectable outages) lives in sim/topology/nyc-wifi.yml (Phase 2,
+# ADR-012), driven by tests/chaos. Do not read uplink behaviour off this stub.
 services:
   gn-01:
     build:

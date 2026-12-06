@@ -27,6 +27,7 @@ func TestValidFixtures(t *testing.T) {
 		"config/examples/single-node.yaml",
 		"config/examples/three-node-mesh.yaml",
 		"config/examples/full-five-node.yaml",
+		"config/examples/nyc-wifi-gateway.yaml",
 		"config/profiles/edge.yaml",
 		"config/profiles/mbn.yaml",
 		"config/profiles/gateway.yaml",
@@ -121,4 +122,62 @@ func TestSemanticChecks(t *testing.T) {
 			t.Error("malformed YAML was accepted")
 		}
 	})
+}
+
+// TestOptimizerWarnings (Phase 2, ADR-012): portal auto-auth without a
+// credentials secret file warns but does NOT fail validation; with a
+// secret file there is no warning; an optimizer with no wlan interface
+// warns as well.
+func TestOptimizerWarnings(t *testing.T) {
+	base := func() string {
+		b, err := os.ReadFile(filepath.Join(repoRoot(t), "config", "profiles", "gateway.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The profile ships an optimizer block; the cases below insert
+		// their own, so strip the shipped one for a clean base.
+		return strings.Replace(string(b),
+			"  optimizer:\n    enabled: true\n    wifi_interface: wlan0\n    portal_auto_auth: false\n", "", 1)
+	}
+	join := func(w []string) string { return strings.Join(w, " | ") }
+
+	// Auto-auth without a secret: valid, one warning.
+	y := strings.Replace(base(), "  providers:", "  optimizer: {enabled: true, portal_auto_auth: true}\n  providers:", 1)
+	cfg, _, err := LoadBytes([]byte(y), "auto-auth-no-secret")
+	if err != nil {
+		t.Fatalf("auto-auth without secret must be valid (warn, not fail): %v", err)
+	}
+	w := Warnings(cfg)
+	if len(w) != 1 || !strings.Contains(join(w), "portal_auto_auth") || !strings.Contains(join(w), "credentials_secret") {
+		t.Fatalf("expected exactly the portal_auto_auth warning, got %v", w)
+	}
+
+	// Auto-auth WITH a secret: no warning.
+	y = strings.Replace(base(), "  providers:", "  optimizer: {enabled: true, portal_auto_auth: true, credentials_secret: /var/lib/ngpfi/secrets/wifi-portal.conf}\n  providers:", 1)
+	cfg, _, err = LoadBytes([]byte(y), "auto-auth-with-secret")
+	if err != nil {
+		t.Fatalf("auto-auth with secret must be valid: %v", err)
+	}
+	if w := Warnings(cfg); len(w) != 0 {
+		t.Fatalf("expected no warnings with a credentials secret, got %v", w)
+	}
+
+	// Optimizer enabled but no wlan interface anywhere: warns.
+	y = strings.Replace(base(), "interfaces: {wan: eth0, lan: eth1, mesh: eth2, mgmt: eth3, wlan: wlan0}",
+		"interfaces: {wan: eth0, lan: eth1, mesh: eth2, mgmt: eth3}", 1)
+	y = strings.Replace(y, "  providers:", "  optimizer: {enabled: true, wifi_interface: wlan0}\n  providers:", 1)
+	cfg, _, err = LoadBytes([]byte(y), "optimizer-no-wlan")
+	if err != nil {
+		t.Fatalf("optimizer without wlan must be valid: %v", err)
+	}
+	if w := Warnings(cfg); len(w) == 0 || !strings.Contains(join(w), "no node declares an interfaces.wlan") {
+		t.Fatalf("expected the no-wlan warning, got %v", w)
+	}
+
+	// Resale + auto-auth without secret: the resale rule still FAILS.
+	y = strings.Replace(base(), "  providers:", "  optimizer: {enabled: true, portal_auto_auth: true}\n  providers:", 1)
+	y += "\nlegal: {resale: true}\n"
+	if _, _, err := LoadBytes([]byte(y), "resale-auto-auth"); err == nil {
+		t.Fatal("resale without authorization_ref must still fail even with the optimizer warning")
+	}
 }

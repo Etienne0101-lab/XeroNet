@@ -1,10 +1,9 @@
 # Architecture — NGP-FI
 
-> **Status: Phase 1.** L2 generators, L3 service plane, split DNS, and
-> `ngpfi apply` against real destinations are built (below). The
-> failover daemon (Phase 2), mesh/overlay (Phase 3), DTN/deadmesh
-> daemons (Phase 4), and controller plane (Phase 5) are not built yet;
-> nothing here claims they work.
+> **Status: Phase 3.** The failover daemon, health probes, policy
+> routing drivers, the NYC Wi-Fi optimizer, and the mesh/overlay are
+> built (below). The DTN/deadmesh daemons (Phase 4) and controller
+> plane (Phase 5) are not built yet; nothing here claims they work.
 
 ## Layer model (binding, §3)
 
@@ -53,6 +52,11 @@ preemption · R5 DTN auto-enabled on P4 · R6 structured event + counter per
 transition · R7 manual override expires after 1 h unless `--sticky` ·
 R8 pure function `(state, event) -> (state, actions)`.
 Implementation: `cli/internal/failover/` (Phase 0, tested exhaustively).
+Phase 2 adds the daemon that drives it (`cli/internal/daemon`) and the
+optimizer that picks P1's source (`cli/internal/optimizer`): P1 is
+carried by DePIN by default and by an eligible NYC Wi-Fi network when
+its score beats the DePIN reference (70) or DePIN is down. A P1 source
+switch is not a tier transition.
 
 ## Data flow
 
@@ -136,6 +140,82 @@ verbatim and pinned with `no-resolv` + `strict-order`; upstream
 `system` means `/etc/resolv.conf`. Local names resolve with every
 uplink down — proven by `tests/e2e/split-dns-and-uplink.py`.
 
+## Phase 2 — what was built
+
+### Failover daemon (ADR-013)
+
+`ngpfi daemon` (systemd unit `ngpfi-health-probe.service`,
+`ExecStart=/usr/local/bin/ngpfi daemon`) is a thin loop around the
+pure Phase 0 state machine: reload persisted state → optimizer pass →
+probe every tier → feed results into `failover.Transition` → perform
+the returned actions → persist state. It is the only place side
+effects happen; the machine itself still does no I/O (ADR-004).
+
+- **Probers** (`cli/internal/prober`): Real — ICMP to 1.1.1.1 +
+  8.8.8.8 (`ping`), HTTP 204 (`curl`), DNS resolve (`dig`); a tier is
+  healthy at >= 2 of 4. Sim — fault-injector HTTP API (the sim/chaos
+  backend). A probe error counts as a failed probe. The daemon fails
+  fast at startup when the real prober's tools are missing. In this
+  sandbox ICMP is blocked (raw sockets: Operation not permitted), so
+  the real prober cannot run here — the sim prober is the gate
+  evidence path, per ADR-005.
+- **Routing drivers** (`cli/internal/routing`): IP — static fwmark ->
+  table rules installed once (idempotent), then `ip route replace
+  default` in the main table AND the active tier's table on every
+  switch (gateway learned from the interface's own default route;
+  dev-only when there is none). Model — writes routing-model.json
+  (sim/sandbox evidence). The rendered nftables ruleset does not mark
+  packets, so the fwmark rules alone do not move traffic — the
+  default-route switch is what moves it. P4 has no IP default route:
+  it is a SOCKS5 bridge + DTN queue (Phase 4).
+- **State files** (state dir, default `~/.local/state/ngpfi`):
+  `failover-state.json` (machine state, also written by `uplink
+  failover`), `probe-state.json` (per-tier health/latency, active
+  path, P1 source, transitions, override), `optimizer-state.json`
+  (candidates, scores, selection, portal action — the Phase 5
+  dashboards/alerts hook), `portal-attestations.json` (operator
+  portal clearances, CLI-written), `routing-model.json` (sim driver),
+  `dtn-enabled` (marker file, present exactly while on P4 — R5),
+  `ngpfi.log` (structured JSON events; `ngpfi logs [-f]` reads it).
+- **Timings proven by chaos tests** (`tests/chaos/`): down after 3
+  failed probes (~3 s at the 1 s test interval), recovery preempts
+  after 5 good probes (~5 s), 4 good probes never preempt, zero
+  unforced transitions in a 30-minute soak under steady faults.
+
+### NYC free mesh Wi-Fi optimizer (ADR-012, decided)
+
+NYC free mesh Wi-Fi is a **P1-class source alongside DePIN**
+(`cli/internal/optimizer`). The state machine keeps its four tiers;
+P1 is Up when DePIN is up OR an optimizer-selected Wi-Fi network is
+up and eligible.
+
+- **Discovery/attach:** `iw dev <iface> scan` + `wpa_cli` on a real
+  gateway (network blocks live in the operator's secret file; the
+  scanner never handles credentials); sim scanner against the fault
+  injector's `/wifi` endpoints in the harness. Edge Nodes with a
+  Wi-Fi client interface reuse the same scanner interface.
+- **Scoring (pure function, 0–100):** signal 30, latency 25, loss 15,
+  usable bandwidth 30. Eligibility floors: portal not present,
+  signal >= -85 dBm, bandwidth >= 256 kbps, network up. A candidate
+  wins the P1 path when its score beats the DePIN reference (**70**),
+  or whenever DePIN is Down. A P1 source switch is logged
+  (`p1-source-changed`) but is NOT a failover transition.
+- **Captive portals:** detected by an HTTP 204 check (204 = none;
+  anything else = portal). A portal-present network scores 0, is
+  never selected, never attached, and never carries traffic. The auth
+  step is surfaced via `ngpfi optimizer status` and the
+  `portal_action_required` field in optimizer-state.json.
+  `ngpfi optimizer portal-clear <id>` records the operator's
+  clearance (sim: clears the modelled portal; real: attestation +
+  daemon re-verification). Automated re-auth only with
+  operator-supplied credentials via a secret file, and only where the
+  network's terms permit — see `docs/legal-compliance.md`.
+- **Sim harness:** fault-injector `/wifi` endpoints (nycmesh-1234,
+  LinkNYC with a portal that starts present, nycmesh-9876;
+  up/down/degrade/portal/attach), emulator profiles `nycmesh-wifi`
+  and `linknyc`, topology `sim/topology/nyc-wifi.yml` (the real daemon
+  against the injector).
+
 ### Apply — real destinations (ADR-007)
 
 `ngpfi apply` maps each artifact to its real path
@@ -147,6 +227,59 @@ Apply is idempotent; a destination collision (two artifacts, one path,
 different bytes) fails loudly — `apply --root` supports one gateway
 and one edge node per root.
 
+## Phase 3 — what was built
+
+### L1 mesh (ADR-014)
+
+- HaLow + BATMAN-adv as real configs: `halow.conf` (`iw` mesh-point
+  join, per-node mesh IP — mbn-01 → 10.20.0.2/16), `batman-adv.conf`
+  (the real `batctl` command set — there is no batctl config file),
+  `gate-advertisement.conf` (any MBN with an uplink advertises,
+  `batctl gw_mode server`; without one, `gw_mode off`), and
+  `mesh-up.sh` (operator bring-up, installed executable, never run by
+  the installer — ADR-010).
+- LoRa + Meshtastic + Reticulum: `meshtastic-channel.yaml` (real
+  export shape, LONG_FAST / US, PSK by secret-file path only) and
+  `reticulum.conf` (real RNS config: LoRa PipeInterface + Mesh UDP
+  Interface over `bat0:4242`). The LoRa sim uses the documented
+  profile floor (1 s, 5% loss, 1 kbps); LoRa hops carry hop penalty
+  100 vs HaLow 30, so a HaLow drop fails over to LoRa without the
+  peer disappearing.
+- `install-mbn.sh` is a full provisioner (HaLow/BATMAN-adv, LoRa/
+  Meshtastic, Reticulum + identity — `rnid -g` once, 0600, never
+  logged, deferred to first boot when no Reticulum tooling is
+  present — LoRa serial bridge, rnsd unit installed-not-enabled).
+- `ngpfi mesh peers` (and `--json`) merges the BATMAN-adv originator
+  table with the Reticulum peer table and converges after a node
+  removal.
+- The emulator is interface-compatible by construction: the ONLY
+  hardware-dependent line in `reticulum.conf` is the PipeInterface
+  `command`. The adapter test proves it (RNS's own parser, real
+  Meshtastic protobufs, batctl grammar).
+
+### L5 overlay (ADR-015)
+
+- One overlay per node (`security.wireguard_overlay`): `raw` →
+  `overlay/wg0.conf` (overlay /32s from the top of the mesh /16,
+  gn-01 → 10.20.0.201, `@WG_PRIVATE_KEY@` placeholder),
+  `tailscale` → `overlay/tailscale-up.sh` (authkey by 0600 secret
+  file, `--advertise-routes=<mesh subnet>`), `zerotier` →
+  `overlay/zerotier-join.sh` (`@ZEROTIER_NETWORK_ID@`, 16 hex).
+  No key material is ever rendered; no paid dependency (Tailscale
+  free tier or headscale, ZeroTier free tier). Installers install +
+  validate, never activate.
+- DTN hooks only: `p4-enter` → enable-queue, `uplink-up` →
+  flush-queue, `p4-leave` → disable-queue on `dtn-queue.json`
+  (`dtn-hook.sh`, file operations only). The DTN daemon is Phase 4.
+
+### Gateway HA (ADR-016)
+
+- keepalived model per RFC 3768 (MASTER advertises every
+  `advert_int`; BACKUP promotes after 3×`advert_int` + skew;
+  preempt on; no `auth_pass` — the election is protected by
+  nftables). Phase 3 measures the promotion wall-clock and reports
+  it honestly; the 10 s target is a G5 gate, re-verified in Phase 5.
+
 ## Phase map
 
 - Phase 0 (done): CLI, schema + validator, deterministic renderer,
@@ -154,9 +287,13 @@ and one edge node per root.
 - Phase 1 (done): gateway + edge installers, L2 generators, service
   plane, split DNS, `apply` to real destinations, Wi-Fi client
   interface (optimizer stub, ADR-012).
-- Phase 2: failover daemon, health probes, `ngpfi uplink *` live paths,
-  optimizer subsystem (NYC free mesh Wi-Fi uplink, ADR-012).
-- Phase 3: HaLow/BATMAN + LoRa/Meshtastic/Reticulum, MBN installer.
+- Phase 2 (done): failover daemon, health probes, `ngpfi uplink *`
+  live paths, routing drivers, DTN enable signal, optimizer
+  subsystem (NYC free mesh Wi-Fi uplink, ADR-012 decided), chaos
+  suite + 30-minute soak.
+- Phase 3 (done): HaLow/BATMAN + LoRa/Meshtastic/Reticulum mesh,
+  MBN installer, L5 overlay (Reticulum, WireGuard/Tailscale,
+  ZeroTier), DTN hooks, gateway-HA promotion measurement.
 - Phase 4: DTN service, deadmesh bridge + activation policy, reboot survival.
 - Phase 5: controller plane, renderer service, dashboards, alerts, web UI.
 - Phase 6: hardening, signed release, full doc verification.

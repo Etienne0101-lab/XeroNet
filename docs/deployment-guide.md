@@ -1,9 +1,10 @@
 # Deployment Guide — NGP-FI
 
-> **Status: Phase 1.** Gateway + edge provisioning is built and tested
-> (see below). The failover daemon (Phase 2), mesh/overlay installers
-> (Phase 3), DTN/deadmesh daemons (Phase 4), and controller plane
-> (Phase 5) are not built yet; nothing here claims they work.
+> **Status: Phase 3.** Gateway + edge provisioning, the failover
+> daemon, the NYC Wi-Fi optimizer, and the mesh/overlay installers
+> are built and tested (see below). The DTN/deadmesh daemons
+> (Phase 4) and controller plane (Phase 5) are not built yet; nothing
+> here claims they work.
 
 ## Prerequisites
 
@@ -36,13 +37,13 @@ make test
 ./bin/ngpfi render ngpfi-config/ngpfi.yaml --out ./out
 ```
 
-## Per-role install (Phase 1: gateway + edge built)
+## Per-role install (Phase 3: gateway + edge + MBN built)
 
 | Role | Installer | Phase |
 |---|---|---|
 | Gateway | `installers/install-gateway.sh` | Phase 1 — built |
 | Edge (rooted phone) | `installers/install-edge.sh` | Phase 1 — built |
-| Mesh Backbone (RPi) | `installers/install-mbn.sh` | Phase 3 |
+| Mesh Backbone (RPi) | `installers/install-mbn.sh` | Phase 3 — built |
 | Controller | `installers/install-controller.sh` | Phase 5 |
 
 All installers are idempotent and support `--dry-run` and `--root <dir>`
@@ -74,15 +75,165 @@ sudo ./installers/install-edge.sh --config my-network.yaml
    netlink is unavailable). The ruleset is installed, NOT loaded —
    activate by hand: `nft -f /etc/nftables.d/ngpfi.nft`.
 7. Split DNS validation (`dnsmasq --test`).
-8. Units installed but NOT enabled: `ngpfi-health-probe` (daemon lands
-   Phase 2), `ngpfi-dtn-queue` and `ngpfi-deadmesh` (Phase 4).
+8. Units installed but NOT enabled: `ngpfi-dtn-queue` and
+   `ngpfi-deadmesh` (Phase 4). `ngpfi-health-probe` is a REAL daemon
+   in Phase 2 — still not enabled by the installer (ADR-010). Enable
+   it by hand once provisioned (see "Starting the daemon" below).
 9. Wi-Fi client interface (optional): only when the gateway config
    declares a `wlan` interface — installs
-   `/etc/wpa_supplicant/wpa_supplicant-<iface>.conf` (disabled until
-   the Phase 2 optimizer attaches it) and notes the operator step:
-   network blocks go in `/var/lib/ngpfi/secrets/wifi-client.conf`
-   (0600), never in config. A gateway without Wi-Fi hardware provisions
-   cleanly (this step is skipped).
+   `/etc/wpa_supplicant/wpa_supplicant-<iface>.conf` and notes the
+   operator steps: network blocks go in
+   `/var/lib/ngpfi/secrets/wifi-client.conf` (0600), never in config;
+   if a portal needs automated re-auth, its credentials go in a
+   separate secret file referenced as
+   `uplink.optimizer.credentials_secret` (see "NYC deployment notes").
+   A gateway without Wi-Fi hardware provisions cleanly (this step is
+   skipped).
+10. L5 overlay (Phase 3): validates the rendered overlay artifacts
+    under `etc/ngpfi/<node>/overlay/` (`wg0.conf`,
+    `tailscale-up.sh`, or `zerotier-join.sh`, per
+    `security.wireguard_overlay`) and prints the operator steps.
+    Nothing is activated — see "L5 overlay" below.
+
+### MBN install (what it does)
+
+```sh
+sudo ./installers/install-mbn.sh --config my-network.yaml
+```
+
+1. Preflight directories (`/var/lib/ngpfi`, `/etc/ngpfi`,
+   `/etc/reticulum`, secrets + identities `0700`).
+2. `ngpfi apply --config <file>` — renders and installs the MBN
+   artifacts (`batman-adv.conf`, `halow.conf`,
+   `meshtastic-channel.yaml`, `reticulum.conf`,
+   `gate-advertisement.conf`, `mesh-up.sh`,
+   `ngpfi-reticulum.service`, plus the overlay artifact when the
+   node declares one).
+3. HaLow + BATMAN-adv: validates `halow.conf` (interface `halow0`,
+   mesh `ngpfi-mesh`) and every line of `batman-adv.conf` against
+   the `batctl` command grammar. A missing HaLow interface is a
+   warning, not a failure — the config is installed and the §9
+   emulator is the test stand-in.
+4. Mesh bring-up script: installs `mesh-up.sh` to
+   `/usr/local/bin/ngpfi-mesh-up` (0755), syntax-checked with
+   `sh -n`, **never run** (ADR-010). Run it by hand after
+   provisioning: `sh /usr/local/bin/ngpfi-mesh-up`.
+5. LoRa + Meshtastic: validates the channel config (LONG_FAST, US)
+   and refuses any file that renders a PSK value — the PSK lives in
+   `/var/lib/ngpfi/secrets/meshtastic.psk` (base64, 0600) and is
+   substituted at install time. A missing `/dev/ttyUSB0` is a
+   warning, not a failure.
+6. Reticulum: installs the rendered config to
+   `/etc/reticulum/config` and generates the node identity once with
+   the real `rnid -g`, stored 0600 at
+   `security.reticulum.identity_path` (default
+   `/var/lib/ngpfi/reticulum`), never logged. If no Reticulum
+   tooling is present, generation is deferred to first boot and the
+   installer says so plainly — it never fabricates a file. The rnsd
+   unit (`ngpfi-reticulum.service`) is installed but NOT enabled;
+   enable it by hand once provisioned:
+   `systemctl enable --now ngpfi-reticulum.service`.
+7. LoRa serial bridge: installs
+   `layers/l1-mesh/lora/lora-serial-bridge.py` to
+   `/usr/local/bin/ngpfi-lora-bridge` (0755, `py_compile`-checked) —
+   the real-hardware counterpart of the sim bridge.
+8. Gate advertisement: reports whether this node advertises
+   Internet reachability (`gate_advertise: true` + `gw_mode server`
+   when it has an uplink, `false` + `off` otherwise).
+
+### L5 overlay (what it does)
+
+The overlay is selected per node by `security.wireguard_overlay`
+(`tailscale`, `zerotier`, `raw`, or `none`). `ngpfi render` emits
+one artifact per gateway node; `install-gateway.sh` step 10
+validates it and prints the operator steps. Nothing is activated by
+an installer (ADR-010).
+
+| Overlay | Rendered artifact | Operator steps (by hand) |
+|---|---|---|
+| raw WireGuard | `overlay/wg0.conf` (`@WG_PRIVATE_KEY@` placeholder, overlay /32 from the top of the mesh /16) | 1) `wg genkey > /var/lib/ngpfi/secrets/wg0.key` (0600) 2) `sh layers/l5-overlay/wireguard/install.sh --artifact <wg0.conf> --key-file /var/lib/ngpfi/secrets/wg0.key` 3) `wg-quick up wg0` |
+| Tailscale | `overlay/tailscale-up.sh` (`--authkey-file /var/lib/ngpfi/secrets/tailscale.authkey --advertise-routes=<mesh subnet> --accept-dns=false`) | 1) put the auth key in `/var/lib/ngpfi/secrets/tailscale.authkey` (0600) 2) `sh layers/l5-overlay/wireguard/install-tailscale.sh --script <up script> --authkey-file <authkey file>` 3) `sh <up script>` |
+| ZeroTier | `overlay/zerotier-join.sh` (`zerotier-cli join @ZEROTIER_NETWORK_ID@`) | 1) `sh layers/l5-overlay/zerotier/install.sh --script <join script> --network-id <16-hex>` 2) `zerotier-cli join <16-hex>` |
+
+No paid dependency: Tailscale free tier or self-hosted headscale
+(`--login-server` on the up script); ZeroTier free tier; raw
+WireGuard needs nothing. DTN is hooks only in Phase 3 (see
+`layers/l5-overlay/dtn/hooks.md`) — the daemon lands in Phase 4.
+
+## Starting the daemon
+
+The failover daemon is installed by the gateway installer but never
+enabled (ADR-010). Start it by hand:
+
+```sh
+sudo systemctl enable --now ngpfi-health-probe.service
+./bin/ngpfi uplink status            # active tier, per-tier latency, P1 source
+./bin/ngpfi uplink status --json     # machine-readable
+./bin/ngpfi logs -f                  # follow the structured event log
+```
+
+What the daemon does every probe interval (30 s by default,
+`uplink.probe_interval_s`): reloads persisted state (a CLI
+`ngpfi uplink failover <tier>` is picked up within one interval),
+scans the optimizer, probes every tier (ICMP x2 + HTTP 204 + DNS;
+healthy at >= 2 of 4), feeds results into the failover state machine,
+and performs the returned actions — routing switch, DTN flag,
+structured event. Manual override: `ngpfi uplink failover <tier>`
+expires after 1 h unless `--sticky`.
+
+State files (default `~/.local/state/ngpfi`, override with
+`--state-dir` or `NGPFI_STATE_DIR`): `failover-state.json`,
+`probe-state.json`, `optimizer-state.json`,
+`portal-attestations.json`, `routing-model.json`, `dtn-enabled`
+(marker, present exactly while on P4), `ngpfi.log`.
+
+Run it in the foreground for testing (sim backend — no radios, no
+root needed):
+
+```sh
+./bin/ngpfi daemon --prober sim --routing sim --probe-interval 1 \
+  --fault-injector http://127.0.0.1:8901 --config my-network.yaml
+```
+
+## NYC deployment notes (optimizer)
+
+Where this applies: New York City, where NYC Mesh community nodes
+(nycmesh.net) and NYC public free Wi-Fi (LinkNYC kiosks) are in
+range of the gateway. The optimizer is a P1-class source alongside
+DePIN (ADR-012): it wins the P1 path when its score (signal,
+latency, loss, usable bandwidth) beats the DePIN reference of 70, or
+whenever DePIN is down.
+
+Hardware the gateway needs: a Wi-Fi client interface — a radio that
+can run as a station (`wlan0` in the examples; declare it as
+`interfaces.wlan` on the gateway node and enable the optimizer with
+`uplink.optimizer: {enabled: true, wifi_interface: wlan0}`). The
+radio must support the 2.4/5 GHz bands the local nodes use; a USB
+Wi-Fi adapter with an external antenna is the usual choice for a
+mini-PC gateway. No Wi-Fi hardware = the optimizer has nothing to
+attach to (`ngpfi validate` warns, and the daemon runs without it).
+
+Operator steps:
+
+1. Add the network blocks for the SSIDs you may join to
+   `/var/lib/ngpfi/secrets/wifi-client.conf` (0600). Never put an
+   SSID or key in the deployment config or a rendered artifact.
+2. When a network shows a captive portal, complete the
+   authentication yourself (browser/phone), then record it:
+   `ngpfi optimizer portal-clear <network-id>`. The daemon
+   re-verifies with an HTTP 204 check before the network becomes
+   eligible. Traffic NEVER routes through a portal-present network.
+3. Automated re-auth is off by default. Enable it only with
+   operator-supplied credentials in a separate secret file
+   (`uplink.optimizer.credentials_secret`) and only where the
+   network's terms permit client use. `ngpfi validate` warns when
+   `portal_auto_auth` is set without that file.
+4. Check the optimizer's decision any time:
+   `ngpfi optimizer status` (or `--json` for the Phase 5 dashboards).
+
+Legal: client use per each network's terms only; no resale of the
+connection; no unauthorized access. See `docs/legal-compliance.md`
+(NYC Mesh / public Wi-Fi section) before serving third parties.
 
 ### Edge install (what it does)
 
@@ -140,9 +291,12 @@ dig @127.0.0.1 foo.mesh.local          # -> 10.20.20.1 (wildcard)
 ```sh
 ./bin/ngpfi doctor          # preflight: hardware, radios, power, perms, split DNS, rulesets
 ./bin/ngpfi health          # node + uplink health (controller plane, Phase 5)
-./bin/ngpfi uplink status   # active tier (live daemon, Phase 2)
+./bin/ngpfi uplink status   # live daemon state: active tier, latency, P1 source, transitions
+./bin/ngpfi optimizer status  # NYC Wi-Fi candidates, scores, selection, portal actions
 make sim                    # sim self-tests + split-DNS/P3 e2e (when dnsmasq + dig exist)
 make e2e                    # the split-DNS/P3 e2e test, hard requirement
+make chaos                  # failover cascade + NYC Wi-Fi chaos tests (~1 min)
+make soak                   # 30-minute no-flap soak (~31 min; do not shorten)
 ```
 
 ## Upgrades

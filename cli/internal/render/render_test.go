@@ -252,10 +252,18 @@ func TestGatewayPhase1Artifacts(t *testing.T) {
 	if !strings.Contains(gn("policy-routing.conf"), "mark 0x3 (P3 cellular)") {
 		t.Error("policy-routing.conf is missing the P3 mark")
 	}
-	for _, unit := range []string{"health-probe.service", "dtn-queue.service", "deadmesh.service"} {
+	for _, unit := range []string{"dtn-queue.service", "deadmesh.service"} {
 		if !strings.Contains(gn(unit), "must not be enabled yet") && !strings.Contains(gn(unit), "must NOT be enabled yet") {
 			t.Errorf("%s does not carry the do-not-enable-yet note", unit)
 		}
+	}
+	// Phase 2: the health-probe unit is a REAL daemon now.
+	probe := gn("health-probe.service")
+	if !strings.Contains(probe, "ExecStart=/usr/local/bin/ngpfi daemon") {
+		t.Error("health-probe.service does not start the real daemon (ngpfi daemon)")
+	}
+	if strings.Contains(probe, "must NOT be enabled yet") || strings.Contains(probe, "must not be enabled yet") {
+		t.Error("health-probe.service still carries the Phase 1 do-not-enable note; the daemon is real in Phase 2")
 	}
 }
 
@@ -383,6 +391,187 @@ func TestSplitDNSIdenticalAcrossNodes(t *testing.T) {
 	b := files[filepath.Join("en-01", "split-dns.conf")]
 	if !bytes.Equal(a, b) {
 		t.Error("gateway and edge split-dns.conf differ; they must be byte-identical (shared header + deployment-wide body)")
+	}
+}
+
+// --- Phase 3 tests: mesh + overlay artifacts ---
+
+// Mesh (Phase 3, ADR-014): MBN artifacts are REAL configs — a batctl
+// command set, `iw` mesh-point bring-up, a Meshtastic export-shape
+// channel file, and a genuine Reticulum config file — not the Phase 1
+// sketches. Gate advertisement follows the uplink rule.
+func TestMeshPhase3Artifacts(t *testing.T) {
+	cfg := loadExample(t, "three-node-mesh.yaml")
+	files := renderAll(t, cfg, t.TempDir())
+	mbn := func(node, name string) string {
+		data, ok := files[filepath.Join(node, name)]
+		if !ok {
+			t.Fatalf("node %s missing artifact %s", node, name)
+		}
+		return string(data)
+	}
+	// Reticulum: a real configobj file rnsd can read.
+	ret := mbn("mbn-01", "reticulum.conf")
+	for _, want := range []string{
+		"[reticulum]", "enable_transport = yes", "instance_name = mbn-01",
+		"[interfaces]", "[[LoRa Pipe Interface]]", "type = PipeInterface",
+		"[[Mesh UDP Interface]]", "type = UDPInterface", "device = bat0",
+	} {
+		if !strings.Contains(ret, want) {
+			t.Errorf("reticulum.conf missing %q", want)
+		}
+	}
+	if strings.Contains(ret, "transport_enabled = true") {
+		t.Error("reticulum.conf still carries the Phase 1 pseudo-config key transport_enabled")
+	}
+	// BATMAN-adv: real batctl commands, including the interface add.
+	bat := mbn("mbn-01", "batman-adv.conf")
+	for _, want := range []string{
+		"batctl if add halow0", "batctl gw_mode", "batctl orig_interval 1000",
+		"batctl hop_penalty 30",
+	} {
+		if !strings.Contains(bat, want) {
+			t.Errorf("batman-adv.conf missing %q", want)
+		}
+	}
+	// HaLow: `iw` mesh-point bring-up with a per-node mesh IP.
+	halow := mbn("mbn-01", "halow.conf")
+	if !strings.Contains(halow, "mesh_ip: 10.20.0.2/16") {
+		t.Errorf("mbn-01 halow.conf has the wrong mesh IP: %q", halow)
+	}
+	if !strings.Contains(mbn("mbn-02", "halow.conf"), "mesh_ip: 10.20.0.3/16") {
+		t.Error("mbn-02 halow.conf has the wrong mesh IP (want 10.20.0.3/16)")
+	}
+	// Meshtastic: real export shape, PSK by secret-file path only.
+	mesh := mbn("mbn-01", "meshtastic-channel.yaml")
+	for _, want := range []string{
+		"channel_settings:", "modem_preset: LONG_FAST", "region: US",
+		"psk: <see /var/lib/ngpfi/secrets/meshtastic.psk>",
+	} {
+		if !strings.Contains(mesh, want) {
+			t.Errorf("meshtastic-channel.yaml missing %q", want)
+		}
+	}
+	// Bring-up script + rnsd unit are installed (never run/enabled here).
+	if !strings.Contains(mbn("mbn-01", "mesh-up.sh"), "batctl if add halow0") {
+		t.Error("mesh-up.sh does not execute the BATMAN-adv bring-up")
+	}
+	unit := mbn("mbn-01", "ngpfi-reticulum.service")
+	if !strings.Contains(unit, "ExecStart=/usr/local/bin/rnsd --config /etc/reticulum") {
+		t.Error("ngpfi-reticulum.service does not start rnsd with the system config dir")
+	}
+	if !strings.Contains(unit, "NOT enabled") {
+		t.Error("ngpfi-reticulum.service must carry the do-not-enable-yet note (ADR-010)")
+	}
+}
+
+// Gate advertisement (ADR-014): an MBN with an uplink advertises
+// (gw_mode server); an MBN without one does not (gw_mode off). The
+// three-node-mesh example ships mbn-01 with a DePIN uplink and mbn-02
+// without one, so this is asserted on the example itself.
+func TestGateAdvertisementFollowsUplink(t *testing.T) {
+	cfg := loadExample(t, "three-node-mesh.yaml")
+	files := renderAll(t, cfg, t.TempDir())
+	gate1 := string(files[filepath.Join("mbn-01", "gate-advertisement.conf")])
+	if !strings.Contains(gate1, "gate_advertise: true") || !strings.Contains(gate1, "batman_gw_mode: server") {
+		t.Errorf("mbn-01 with an uplink must advertise: %q", gate1)
+	}
+	if !strings.Contains(string(files[filepath.Join("mbn-01", "batman-adv.conf")]), "batctl gw_mode server") {
+		t.Error("mbn-01 batman-adv.conf must set gw_mode server")
+	}
+	gate2 := string(files[filepath.Join("mbn-02", "gate-advertisement.conf")])
+	if !strings.Contains(gate2, "gate_advertise: false") || !strings.Contains(gate2, "batman_gw_mode: off") {
+		t.Errorf("mbn-02 with no uplink must not advertise: %q", gate2)
+	}
+}
+
+// Overlay (Phase 3, ADR-015): the gateway renders exactly one artifact
+// set for its wireguard_overlay choice, with no key material.
+func TestGatewayOverlayArtifacts(t *testing.T) {
+	root, err := filepath.Abs("../../../")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := os.ReadFile(filepath.Join(root, "config", "examples", "single-node.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// tailscale (as shipped in the example).
+	cfg := loadBytes(t, string(base))
+	files := renderAll(t, cfg, t.TempDir())
+	if _, ok := files[filepath.Join("gn-01", "overlay", "tailscale-up.sh")]; !ok {
+		t.Error("tailscale gateway must render overlay/tailscale-up.sh")
+	}
+	if _, ok := files[filepath.Join("gn-01", "overlay", "wg0.conf")]; ok {
+		t.Error("tailscale gateway must not render overlay/wg0.conf")
+	}
+	// raw WireGuard.
+	raw := loadBytes(t, strings.Replace(string(base), "wireguard_overlay: tailscale", "wireguard_overlay: raw", 1))
+	files = renderAll(t, raw, t.TempDir())
+	wg := string(files[filepath.Join("gn-01", "overlay", "wg0.conf")])
+	if !strings.Contains(wg, "PrivateKey = @WG_PRIVATE_KEY@") {
+		t.Error("raw gateway wg0.conf must carry the private-key placeholder")
+	}
+	if !strings.Contains(wg, "Address = 10.20.0.201/32") {
+		t.Error("raw gateway wg0.conf has the wrong overlay address (want 10.20.0.201/32)")
+	}
+	// zerotier.
+	zt := loadBytes(t, strings.Replace(string(base), "wireguard_overlay: tailscale", "wireguard_overlay: zerotier", 1))
+	files = renderAll(t, zt, t.TempDir())
+	if !strings.Contains(string(files[filepath.Join("gn-01", "overlay", "zerotier-join.sh")]), "@ZEROTIER_NETWORK_ID@") {
+		t.Error("zerotier gateway must render the network-id placeholder join script")
+	}
+	// none: no overlay artifacts at all.
+	none := loadBytes(t, strings.Replace(string(base), "wireguard_overlay: tailscale", "wireguard_overlay: none", 1))
+	files = renderAll(t, none, t.TempDir())
+	for rel := range files {
+		if strings.HasPrefix(rel, filepath.Join("gn-01", "overlay")) {
+			t.Errorf("overlay none must render no overlay artifacts, got %s", rel)
+		}
+	}
+}
+
+// Overlay (Phase 3, ADR-015): MBNs render the same overlay artifacts as
+// the gateway — an MBN joins the overlay its deployment configures.
+func TestMBNOverlayArtifacts(t *testing.T) {
+	root, err := filepath.Abs("../../../")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := os.ReadFile(filepath.Join(root, "config", "examples", "three-node-mesh.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// tailscale (as shipped in the example).
+	cfg := loadBytes(t, string(base))
+	files := renderAll(t, cfg, t.TempDir())
+	ts, ok := files[filepath.Join("mbn-01", "overlay", "tailscale-up.sh")]
+	if !ok {
+		t.Fatal("tailscale MBN must render overlay/tailscale-up.sh")
+	}
+	if !strings.Contains(string(ts), "tailscale up --authkey-file") {
+		t.Error("MBN tailscale-up.sh must invoke tailscale up with the authkey file")
+	}
+	if _, ok := files[filepath.Join("mbn-01", "overlay", "wg0.conf")]; ok {
+		t.Error("tailscale MBN must not render overlay/wg0.conf")
+	}
+	// raw WireGuard: mbn-02 gets 10.20.0.202/32 (200 + node index 2).
+	raw := loadBytes(t, strings.Replace(string(base), "wireguard_overlay: tailscale", "wireguard_overlay: raw", 1))
+	files = renderAll(t, raw, t.TempDir())
+	wg := string(files[filepath.Join("mbn-02", "overlay", "wg0.conf")])
+	if !strings.Contains(wg, "PrivateKey = @WG_PRIVATE_KEY@") {
+		t.Error("raw MBN wg0.conf must carry the private-key placeholder")
+	}
+	if !strings.Contains(wg, "Address = 10.20.0.202/32") {
+		t.Errorf("raw MBN wg0.conf has the wrong overlay address (want 10.20.0.202/32), got:\n%s", wg)
+	}
+	// none: no overlay artifacts for MBNs.
+	none := loadBytes(t, strings.Replace(string(base), "wireguard_overlay: tailscale", "wireguard_overlay: none", 1))
+	files = renderAll(t, none, t.TempDir())
+	for rel := range files {
+		if strings.HasPrefix(rel, filepath.Join("mbn-01", "overlay")) {
+			t.Errorf("overlay none must render no MBN overlay artifacts, got %s", rel)
+		}
 	}
 }
 

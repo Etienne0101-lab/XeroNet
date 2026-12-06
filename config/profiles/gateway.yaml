@@ -21,6 +21,10 @@ uplink:
   down_threshold: 3
   up_threshold: 5
   dtn_on_p4: true
+  optimizer:
+    enabled: true
+    wifi_interface: wlan0
+    portal_auto_auth: false
   providers:
     depin: {adapter: mock}
     tvws: {adapter: mock}

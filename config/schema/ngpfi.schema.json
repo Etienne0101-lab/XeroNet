@@ -1,1 +1,421 @@
-{"$id":"https://ngpfi.example/schema/ngpfi.schema.json","$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"Declarative configuration for an NGP-FI deployment (NGP-FI-WP-001 v1.0, \u00a76.3). Roles are composable: a single device may hold multiple roles in collapsed mode, but separation is the default.","properties":{"legal":{"additionalProperties":false,"properties":{"authorization_ref":{"type":"string"},"jurisdiction":{"type":"string"},"resale":{"type":"boolean"}},"type":"object"},"network":{"additionalProperties":false,"properties":{"client_pool":{"pattern":"^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/[0-9]+$","type":"string"},"dns":{"additionalProperties":false,"properties":{"local_domain":{"pattern":"^[a-z0-9][a-z0-9.-]*$","type":"string"},"upstream":{"items":{"type":"string"},"minItems":1,"type":"array"}},"required":["local_domain"],"type":"object"},"mesh_subnet":{"pattern":"^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/[0-9]+$","type":"string"},"mgmt_subnet":{"pattern":"^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/[0-9]+$","type":"string"},"service_subnet":{"pattern":"^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/[0-9]+$","type":"string"}},"required":["mesh_subnet","client_pool","service_subnet","mgmt_subnet","dns"],"type":"object"},"nodes":{"items":{"additionalProperties":false,"properties":{"hardware":{"enum":["android-arm64","legacy-pc","rpi4","rpi5","mini-pc"],"type":"string"},"id":{"pattern":"^(en|mbn|gn|cn)-[a-z0-9][a-z0-9-]*$","type":"string"},"interfaces":{"additionalProperties":false,"properties":{"lan":{"type":"string"},"mesh":{"type":"string"},"mgmt":{"type":"string"},"wan":{"type":"string"},"wlan":{"description":"Optional Wi-Fi client interface (optimizer uplink, Phase 1/ADR-012).","type":"string"}},"type":"object"},"radios":{"items":{"enum":["halow","lora","wifi"],"type":"string"},"type":"array"},"role":{"enum":["edge","mesh_backbone","gateway","controller"],"type":"string"},"roles":{"description":"Collapsed mode: additional roles held by this device.","items":{"enum":["edge","mesh_backbone","gateway","controller"],"type":"string"},"type":"array"},"rootable":{"type":"boolean"},"services":{"items":{"enum":["homedroid","podroid","termux"],"type":"string"},"type":"array"},"uplinks":{"items":{"enum":["depin","tvws","cellular","lora"],"type":"string"},"minItems":1,"type":"array"}},"required":["id","role","hardware"],"type":"object"},"minItems":1,"type":"array"},"power":{"additionalProperties":false,"properties":{"acca":{"additionalProperties":false,"properties":{"pause_pct":{"maximum":95,"minimum":50,"type":"integer"},"resume_pct":{"maximum":90,"minimum":40,"type":"integer"}},"type":"object"},"mode":{"enum":["bypass","acca","smart-plug","none"],"type":"string"}},"required":["mode"],"type":"object"},"security":{"additionalProperties":false,"properties":{"firewall_default":{"enum":["deny"],"type":"string"},"reticulum":{"additionalProperties":false,"properties":{"enabled":{"type":"boolean"},"identity_path":{"type":"string"}},"required":["enabled"],"type":"object"},"wireguard_overlay":{"enum":["tailscale","zerotier","raw","none"],"type":"string"}},"required":["reticulum","firewall_default"],"type":"object"},"uplink":{"additionalProperties":false,"properties":{"down_threshold":{"maximum":10,"minimum":1,"type":"integer"},"dtn_on_p4":{"type":"boolean"},"failover":{"enum":["strict-priority"],"type":"string"},"probe_interval_s":{"maximum":300,"minimum":5,"type":"integer"},"providers":{"additionalProperties":false,"properties":{"cellular":{"additionalProperties":false,"properties":{"adapter":{"enum":["mock","static"],"type":"string"},"apn":{"type":"string"},"interface":{"type":"string"}},"required":["adapter"],"type":"object"},"depin":{"additionalProperties":false,"properties":{"adapter":{"enum":["mock","static"],"type":"string"},"endpoint":{"type":"string"}},"required":["adapter"],"type":"object"},"lora":{"additionalProperties":false,"properties":{"adapter":{"enum":["mock","static"],"type":"string"},"device":{"type":"string"}},"required":["adapter"],"type":"object"},"tvws":{"additionalProperties":false,"properties":{"adapter":{"enum":["mock","static"],"type":"string"},"database":{"type":"string"},"endpoint":{"type":"string"}},"required":["adapter"],"type":"object"}},"type":"object"},"up_threshold":{"maximum":10,"minimum":1,"type":"integer"}},"required":["failover","probe_interval_s","down_threshold","up_threshold","dtn_on_p4"],"type":"object"},"version":{"description":"Config schema version. Must be 1.","enum":[1],"type":"integer"}},"required":["version","network","nodes","uplink","security","power"],"title":"NGP-FI node configuration","type":"object"}
+{
+ "$id": "https://ngpfi.example/schema/ngpfi.schema.json",
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "additionalProperties": false,
+ "description": "Declarative configuration for an NGP-FI deployment (NGP-FI-WP-001 v1.0, \u00a76.3). Roles are composable: a single device may hold multiple roles in collapsed mode, but separation is the default.",
+ "properties": {
+  "legal": {
+   "additionalProperties": false,
+   "properties": {
+    "authorization_ref": {
+     "type": "string"
+    },
+    "jurisdiction": {
+     "type": "string"
+    },
+    "resale": {
+     "type": "boolean"
+    }
+   },
+   "type": "object"
+  },
+  "network": {
+   "additionalProperties": false,
+   "properties": {
+    "client_pool": {
+     "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/[0-9]+$",
+     "type": "string"
+    },
+    "dns": {
+     "additionalProperties": false,
+     "properties": {
+      "local_domain": {
+       "pattern": "^[a-z0-9][a-z0-9.-]*$",
+       "type": "string"
+      },
+      "upstream": {
+       "items": {
+        "type": "string"
+       },
+       "minItems": 1,
+       "type": "array"
+      }
+     },
+     "required": [
+      "local_domain"
+     ],
+     "type": "object"
+    },
+    "mesh_subnet": {
+     "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/[0-9]+$",
+     "type": "string"
+    },
+    "mgmt_subnet": {
+     "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/[0-9]+$",
+     "type": "string"
+    },
+    "service_subnet": {
+     "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/[0-9]+$",
+     "type": "string"
+    }
+   },
+   "required": [
+    "mesh_subnet",
+    "client_pool",
+    "service_subnet",
+    "mgmt_subnet",
+    "dns"
+   ],
+   "type": "object"
+  },
+  "nodes": {
+   "items": {
+    "additionalProperties": false,
+    "properties": {
+     "hardware": {
+      "enum": [
+       "android-arm64",
+       "legacy-pc",
+       "rpi4",
+       "rpi5",
+       "mini-pc"
+      ],
+      "type": "string"
+     },
+     "id": {
+      "pattern": "^(en|mbn|gn|cn)-[a-z0-9][a-z0-9-]*$",
+      "type": "string"
+     },
+     "interfaces": {
+      "additionalProperties": false,
+      "properties": {
+       "lan": {
+        "type": "string"
+       },
+       "mesh": {
+        "type": "string"
+       },
+       "mgmt": {
+        "type": "string"
+       },
+       "wan": {
+        "type": "string"
+       },
+       "wlan": {
+        "description": "Optional Wi-Fi client interface (optimizer uplink, Phase 1/ADR-012).",
+        "type": "string"
+       }
+      },
+      "type": "object"
+     },
+     "radios": {
+      "items": {
+       "enum": [
+        "halow",
+        "lora",
+        "wifi"
+       ],
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "role": {
+      "enum": [
+       "edge",
+       "mesh_backbone",
+       "gateway",
+       "controller"
+      ],
+      "type": "string"
+     },
+     "roles": {
+      "description": "Collapsed mode: additional roles held by this device.",
+      "items": {
+       "enum": [
+        "edge",
+        "mesh_backbone",
+        "gateway",
+        "controller"
+       ],
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "rootable": {
+      "type": "boolean"
+     },
+     "services": {
+      "items": {
+       "enum": [
+        "homedroid",
+        "podroid",
+        "termux"
+       ],
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "uplinks": {
+      "items": {
+       "enum": [
+        "depin",
+        "tvws",
+        "cellular",
+        "lora"
+       ],
+       "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
+     }
+    },
+    "required": [
+     "id",
+     "role",
+     "hardware"
+    ],
+    "type": "object"
+   },
+   "minItems": 1,
+   "type": "array"
+  },
+  "power": {
+   "additionalProperties": false,
+   "properties": {
+    "acca": {
+     "additionalProperties": false,
+     "properties": {
+      "pause_pct": {
+       "maximum": 95,
+       "minimum": 50,
+       "type": "integer"
+      },
+      "resume_pct": {
+       "maximum": 90,
+       "minimum": 40,
+       "type": "integer"
+      }
+     },
+     "type": "object"
+    },
+    "mode": {
+     "enum": [
+      "bypass",
+      "acca",
+      "smart-plug",
+      "none"
+     ],
+     "type": "string"
+    }
+   },
+   "required": [
+    "mode"
+   ],
+   "type": "object"
+  },
+  "security": {
+   "additionalProperties": false,
+   "properties": {
+    "firewall_default": {
+     "enum": [
+      "deny"
+     ],
+     "type": "string"
+    },
+    "reticulum": {
+     "additionalProperties": false,
+     "properties": {
+      "enabled": {
+       "type": "boolean"
+      },
+      "identity_path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "enabled"
+     ],
+     "type": "object"
+    },
+    "wireguard_overlay": {
+     "enum": [
+      "tailscale",
+      "zerotier",
+      "raw",
+      "none"
+     ],
+     "type": "string"
+    }
+   },
+   "required": [
+    "reticulum",
+    "firewall_default"
+   ],
+   "type": "object"
+  },
+  "uplink": {
+   "additionalProperties": false,
+   "properties": {
+    "down_threshold": {
+     "maximum": 10,
+     "minimum": 1,
+     "type": "integer"
+    },
+    "dtn_on_p4": {
+     "type": "boolean"
+    },
+    "failover": {
+     "enum": [
+      "strict-priority"
+     ],
+     "type": "string"
+    },
+    "optimizer": {
+     "additionalProperties": false,
+     "description": "NYC free mesh Wi-Fi optimizer (Phase 2, ADR-012): a P1-class free community uplink source.",
+     "properties": {
+      "credentials_secret": {
+       "description": "Path to the operator-supplied portal credentials secret file (0600). Referenced by path only; never a value in config or artifacts.",
+       "type": "string"
+      },
+      "enabled": {
+       "type": "boolean"
+      },
+      "portal_auto_auth": {
+       "description": "Automated captive-portal re-auth, ONLY with operator-supplied credentials via credentials_secret and only where the network's terms permit client use. Warns (does not fail) when enabled without credentials_secret.",
+       "type": "boolean"
+      },
+      "wifi_interface": {
+       "description": "Wi-Fi client interface the optimizer attaches (must match a gateway/edge interfaces.wlan entry).",
+       "type": "string"
+      }
+     },
+     "type": "object"
+    },
+    "probe_interval_s": {
+     "maximum": 300,
+     "minimum": 5,
+     "type": "integer"
+    },
+    "providers": {
+     "additionalProperties": false,
+     "properties": {
+      "cellular": {
+       "additionalProperties": false,
+       "properties": {
+        "adapter": {
+         "enum": [
+          "mock",
+          "static"
+         ],
+         "type": "string"
+        },
+        "apn": {
+         "type": "string"
+        },
+        "interface": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "adapter"
+       ],
+       "type": "object"
+      },
+      "depin": {
+       "additionalProperties": false,
+       "properties": {
+        "adapter": {
+         "enum": [
+          "mock",
+          "static"
+         ],
+         "type": "string"
+        },
+        "endpoint": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "adapter"
+       ],
+       "type": "object"
+      },
+      "lora": {
+       "additionalProperties": false,
+       "properties": {
+        "adapter": {
+         "enum": [
+          "mock",
+          "static"
+         ],
+         "type": "string"
+        },
+        "device": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "adapter"
+       ],
+       "type": "object"
+      },
+      "tvws": {
+       "additionalProperties": false,
+       "properties": {
+        "adapter": {
+         "enum": [
+          "mock",
+          "static"
+         ],
+         "type": "string"
+        },
+        "database": {
+         "type": "string"
+        },
+        "endpoint": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "adapter"
+       ],
+       "type": "object"
+      }
+     },
+     "type": "object"
+    },
+    "up_threshold": {
+     "maximum": 10,
+     "minimum": 1,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "failover",
+    "probe_interval_s",
+    "down_threshold",
+    "up_threshold",
+    "dtn_on_p4"
+   ],
+   "type": "object"
+  },
+  "version": {
+   "description": "Config schema version. Must be 1.",
+   "enum": [
+    1
+   ],
+   "type": "integer"
+  }
+ },
+ "required": [
+  "version",
+  "network",
+  "nodes",
+  "uplink",
+  "security",
+  "power"
+ ],
+ "title": "NGP-FI node configuration",
+ "type": "object"
+}

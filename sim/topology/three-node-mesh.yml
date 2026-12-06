@@ -1,6 +1,10 @@
-# NGP-FI sim topology: three-node mesh (Phase 1 mesh core)
-# Gateway + 2 mesh backbone nodes + 1 edge node, over emulated HaLow links.
-# Phase 0: validates as YAML. BATMAN-adv wiring lands in Phase 3.
+# NGP-FI sim topology: three-node mesh (Phase 3 mesh core)
+# Gateway + 3 mesh backbone nodes + 1 edge node, over emulated HaLow links.
+# Phase 3: the mesh itself is simulated by sim/mesh-simulator/mesh_sim.py,
+# which reads the x-ngpfi-mesh section below (OGM exchange, TQ, purge,
+# kill / link-down control). The compose services are the container
+# shape for a Docker-based run; the sim harness is the CI evidence path
+# (no Docker required, ADR-005).
 services:
   gn-01:
     build:
@@ -29,6 +33,15 @@ services:
     networks:
       mesh:
         ipv4_address: 10.20.0.3
+  mbn-03:
+    build:
+      context: ../..
+      dockerfile: sim/topology/Dockerfile
+    container_name: ngpfi-mbn-03
+    command: ["doctor"]
+    networks:
+      mesh:
+        ipv4_address: 10.20.0.4
   en-01:
     build:
       context: ../..
@@ -58,3 +71,27 @@ networks:
     ipam:
       config:
         - subnet: 10.20.0.0/16
+
+# NGP-FI mesh simulation (Phase 3, read by sim/mesh-simulator/mesh_sim.py).
+# x- keys are compose extension fields: docker compose ignores them.
+# OGM model: BATMAN-adv-like originator exchange (1 s interval, TQ decay
+# per hop, 5 s purge). LoRa links use the LoRa profile FLOOR (1 s latency,
+# 5% loss, 1 kbps — all inside the documented profile ranges): the profile
+# ceiling (30 s) would make OGM purge windows exceed any test budget, so
+# the floor is the documented, in-range stand-in (ADR-014). LoRa hops
+# carry a higher hop penalty (100 vs 30), so a LoRa path always scores
+# below the same-length HaLow path — matching real BATMAN-adv behaviour
+# on a lossy link.
+x-ngpfi-mesh:
+  ogm_interval_s: 1.0
+  purge_timeout_s: 5.0
+  seed: 42
+  observer: mbn-01
+  nodes:
+    mbn-01: {mesh_ip: 10.20.0.2, uplink: true, radios: [halow, lora]}
+    mbn-02: {mesh_ip: 10.20.0.3, uplink: false, radios: [halow, lora]}
+    mbn-03: {mesh_ip: 10.20.0.4, uplink: false, radios: [halow, lora]}
+  links:
+    - {a: mbn-01, b: mbn-02, transports: [halow, lora]}
+    - {a: mbn-01, b: mbn-03, transports: [halow, lora]}
+    - {a: mbn-02, b: mbn-03, transports: [halow, lora]}

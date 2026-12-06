@@ -60,6 +60,17 @@ type Uplink struct {
 	UpThreshold   int                 `yaml:"up_threshold" json:"up_threshold"`
 	DTNOnP4       bool                `yaml:"dtn_on_p4" json:"dtn_on_p4"`
 	Providers     map[string]Provider `yaml:"providers,omitempty" json:"providers,omitempty"`
+	Optimizer     *Optimizer          `yaml:"optimizer,omitempty" json:"optimizer,omitempty"`
+}
+
+// Optimizer configures the NYC free mesh Wi-Fi optimizer (Phase 2,
+// ADR-012). Credentials are referenced by secret-file path only, never
+// as values in config or rendered artifacts.
+type Optimizer struct {
+	Enabled           bool   `yaml:"enabled" json:"enabled"`
+	WiFiInterface     string `yaml:"wifi_interface,omitempty" json:"wifi_interface,omitempty"`
+	PortalAutoAuth    bool   `yaml:"portal_auto_auth,omitempty" json:"portal_auto_auth,omitempty"`
+	CredentialsSecret string `yaml:"credentials_secret,omitempty" json:"credentials_secret,omitempty"`
 }
 
 type Provider struct {
@@ -304,6 +315,33 @@ func semanticChecks(cfg *Config) []string {
 		errs = append(errs, "legal: resale: true requires legal.authorization_ref (resale of a residential line without authorization is out of scope)")
 	}
 	return errs
+}
+
+// Warnings returns non-fatal advisories for a valid config. Warnings
+// never fail `ngpfi validate` (exit 0) but are printed, so an operator
+// sees them before deploying.
+func Warnings(cfg *Config) []string {
+	var warns []string
+	if o := cfg.Uplink.Optimizer; o != nil {
+		// Portal auto-auth without a credentials secret file: warn, do
+		// not fail — unless the config also declares resale, in which
+		// case the resale rule above already fails validation (ADR-012).
+		if o.PortalAutoAuth && strings.TrimSpace(o.CredentialsSecret) == "" {
+			warns = append(warns, "uplink.optimizer: portal_auto_auth is enabled but no credentials_secret file is configured — automated re-auth stays disabled until an operator-supplied secret file is referenced (see docs/legal-compliance.md)")
+		}
+		if o.Enabled {
+			hasWLAN := false
+			for _, n := range cfg.Nodes {
+				if _, ok := n.Interfaces["wlan"]; ok {
+					hasWLAN = true
+				}
+			}
+			if !hasWLAN {
+				warns = append(warns, "uplink.optimizer: enabled but no node declares an interfaces.wlan Wi-Fi client interface — the optimizer has nothing to attach to")
+			}
+		}
+	}
+	return warns
 }
 
 // FindNode returns the node with the given id, or nil.

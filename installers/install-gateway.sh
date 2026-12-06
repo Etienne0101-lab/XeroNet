@@ -1,9 +1,11 @@
 #!/bin/sh
-# NGP-FI Gateway Node installer — Phase 1.
+# NGP-FI Gateway Node installer — Phase 3.
 # Full provisioning: OpenWrt x86 image handling + UCI bundle apply,
 # policy-routing tables, nftables ruleset install (default-deny),
-# health-probe unit, DTN + deadmesh placeholder units (NOT enabled —
-# daemons land in Phases 2/4), split DNS, optional Wi-Fi client interface.
+# health-probe daemon unit (Phase 2, real — NOT enabled here),
+# DTN + deadmesh placeholder units (NOT enabled — daemons land in
+# Phase 4), split DNS, optional Wi-Fi client interface (optimizer),
+# L5 overlay artifacts (Phase 3 — validated, never activated).
 # Idempotent; supports --dry-run and --root <dir> (sandbox: every target
 # path is prefixed with the root, so a real run under --root never touches
 # the live system).
@@ -21,7 +23,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SCRIPT_DIR/lib/common.sh"
 
 ngpfi_parse_args "$@"
-ngpfi_log "NGP-FI gateway installer (Phase 1)"
+ngpfi_log "NGP-FI gateway installer (Phase 3)"
 ngpfi_log "arch=$(ngpfi_detect_arch) os=$(ngpfi_detect_os)"
 if [ "$NGPFI_DRY_RUN" != "1" ] && [ -z "$NGPFI_ROOT" ]; then
     ngpfi_require_root
@@ -140,10 +142,20 @@ else
     ngpfi_log "no split DNS installed (run with --config <file> to render one)"
 fi
 
-# --- 8. Units: installed, never enabled (placeholders) ---
+# --- 8. Units: health-probe is real (Phase 2 daemon); DTN + deadmesh
+#     are still placeholders (Phase 4). Nothing is enabled here
+#     (ADR-010): enable the prober by hand once provisioned:
+#       systemctl enable --now ngpfi-health-probe.service
 for unit in health-probe dtn-queue deadmesh; do
     if [ -f "$R/etc/systemd/system/ngpfi-$unit.service" ]; then
-        ngpfi_log "unit installed (NOT enabled — placeholder, daemon lands in Phase 2/4): ngpfi-$unit.service"
+        case "$unit" in
+            health-probe)
+                ngpfi_log "unit installed (real daemon — NOT enabled; enable with: systemctl enable --now ngpfi-health-probe.service): ngpfi-$unit.service"
+                ;;
+            *)
+                ngpfi_log "unit installed (NOT enabled — placeholder, daemon lands in Phase 4): ngpfi-$unit.service"
+                ;;
+        esac
     fi
 done
 
@@ -154,11 +166,51 @@ if [ -f "$R/etc/ngpfi/uci/wireless" ] && [ -f "$UCI" ]; then
     if [ -n "$WLAN_IFACE" ] && [ -f "$SRC" ]; then
         DST="$R/etc/wpa_supplicant/wpa_supplicant-$WLAN_IFACE.conf"
         ngpfi_copy_if_changed "$SRC" "$DST"
-        ngpfi_log "Wi-Fi client interface $WLAN_IFACE provisioned (disabled until the Phase 2 optimizer attaches it): $DST"
+        ngpfi_log "Wi-Fi client interface $WLAN_IFACE provisioned (the Phase 2 optimizer attaches it when it selects a network): $DST"
         ngpfi_log "operator step: add network blocks to $NGPFI_STATE_DIR/secrets/wifi-client.conf (0600) — never in config"
+        ngpfi_log "operator step: if a portal needs automated re-auth, put the credentials in a separate secret file and reference it as uplink.optimizer.credentials_secret — never in config (see docs/legal-compliance.md)"
     fi
 else
     ngpfi_log "no Wi-Fi client interface configured — skipping (gateway without Wi-Fi hardware provisions cleanly)"
 fi
 
-ngpfi_log "gateway installer Phase 1 complete."
+# --- 10. L5 overlay (Phase 3): validate the rendered artifacts, never
+#     activate. The overlay kind comes from security.wireguard_overlay;
+#     artifacts land under etc/ngpfi/<node>/overlay/ after apply.
+for ov in "$R"/etc/ngpfi/*/overlay/*; do
+    [ -e "$ov" ] || continue
+    case "$(basename "$ov")" in
+        wg0.conf)
+            if grep -q "^\[Interface\]" "$ov" && grep -q "PrivateKey = @WG_PRIVATE_KEY@" "$ov"; then
+                ngpfi_log "overlay artifact valid: $ov (raw WireGuard, key placeholder present)"
+                ngpfi_log "operator steps: 1) wg genkey > $NGPFI_STATE_DIR/secrets/wg0.key (0600)  2) sh layers/l5-overlay/wireguard/install.sh --artifact $ov --key-file $NGPFI_STATE_DIR/secrets/wg0.key  3) wg-quick up wg0 (by hand)"
+            else
+                ngpfi_die "overlay artifact failed validation: $ov"
+            fi
+            ;;
+        tailscale-up.sh)
+            if grep -q "tailscale up --authkey-file" "$ov"; then
+                ngpfi_log "overlay artifact valid: $ov (Tailscale)"
+                ngpfi_log "operator steps: 1) put the auth key in $NGPFI_STATE_DIR/secrets/tailscale.authkey (0600)  2) sh layers/l5-overlay/wireguard/install-tailscale.sh --script $ov --authkey-file $NGPFI_STATE_DIR/secrets/tailscale.authkey  3) sh $ov (by hand)"
+            else
+                ngpfi_die "overlay artifact failed validation: $ov"
+            fi
+            ;;
+        zerotier-join.sh)
+            if grep -q "zerotier-cli join @ZEROTIER_NETWORK_ID@" "$ov"; then
+                ngpfi_log "overlay artifact valid: $ov (ZeroTier)"
+                ngpfi_log "operator steps: 1) sh layers/l5-overlay/zerotier/install.sh --script $ov --network-id <16-hex>  2) zerotier-cli join <16-hex> (by hand)"
+            else
+                ngpfi_die "overlay artifact failed validation: $ov"
+            fi
+            ;;
+        *)
+            ngpfi_log "overlay artifact (unrecognized, left as-is): $ov"
+            ;;
+    esac
+done
+if [ -z "$(ls "$R"/etc/ngpfi/*/overlay/ 2>/dev/null)" ]; then
+    ngpfi_log "no overlay configured (security.wireguard_overlay none/empty) — skipping"
+fi
+
+ngpfi_log "gateway installer Phase 3 complete."

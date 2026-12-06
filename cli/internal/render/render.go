@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"ngpfi/cli/internal/config"
+	"ngpfi/cli/internal/overlay"
 )
 
 //go:embed templates/virtualap/hostapd.conf.tmpl
@@ -346,11 +347,12 @@ func gatewayArtifacts(cfg *config.Config, n *config.Node, target RenderTarget) m
 		"default: P1 (health-checked)\n" +
 		"interfaces: wan=" + wan + " lan=" + lan + " mesh=" + mesh + " mgmt=" + mgmt + "\n"
 	if wlan != "" {
-		policy += "wifi-client: " + wlan + " (P1-class optimizer uplink, Phase 2 — ADR-012;\n" +
-			"  selected by the optimizer, routed via table depin while attached)\n"
+		policy += "wifi-client: " + wlan + " (P1-class optimizer uplink, ADR-012 decided;\n" +
+			"  selected by the optimizer, routed via table depin while attached;\n" +
+			"  the daemon re-points the P1 route at wlan0 when Wi-Fi wins P1)\n"
 	}
 
-	probe := h + "# NOTE (Phase 1): the prober daemon loop lands in Phase 2; this unit\n# is installed but must NOT be enabled yet.\n[Unit]\nDescription=NGP-FI uplink health prober\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/ngpfi uplink status --daemon\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
+	probe := h + "# Uplink health-probe daemon (Phase 2, ADR-013): probes every\n# tier every 30 s (ICMP x2 + HTTP 204 + DNS), drives the failover\n# state machine, the optimizer, and policy routing. Installed by\n# `ngpfi apply`; the installer does NOT enable it (ADR-010) — enable\n# with: systemctl enable --now ngpfi-health-probe.service\n[Unit]\nDescription=NGP-FI uplink health prober\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/ngpfi daemon\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
 	dtn := h + "# NOTE (Phase 1): the DTN queue daemon lands in Phase 4; this unit\n# is a placeholder and must not be enabled yet.\n[Unit]\nDescription=NGP-FI DTN bundle queue (Bundle Protocol v7)\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/ngpfi dtn queue --daemon\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
 	deadmesh := h + "# deadmesh SOCKS5 bridge — installed but INACTIVE until P4 (§6.7).\n# Activation is driven by the failover daemon; never the default path\n# while P1–P3 are healthy.\n# NOTE (Phase 1): the daemon entrypoint and SOCKS5 bridge land in Phase 4;\n# this unit is a placeholder and must not be enabled yet.\n[Unit]\nDescription=NGP-FI deadmesh SOCKS5 bridge (standby)\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/ngpfi uplink failover p4 --activate-deadmesh\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
 	prom := h + "# Prometheus scrape config (gateway node).\nscrape_configs:\n  - job_name: ngpfi-gateway\n    static_configs:\n      - targets: ['localhost:9100']\n    metrics_path: /metrics\n"
@@ -368,6 +370,30 @@ func gatewayArtifacts(cfg *config.Config, n *config.Node, target RenderTarget) m
 		"uci-defaults/50-ngpfi": uciDefaults,
 		"openwrt-image/README":  imageNotes,
 		"jurisdiction-note.txt": h + "Startup reminder (§7.5): verify jurisdiction rules before serving\nthird parties — resale authorization, TVWS database allocation, CBRS/SAS\nregistration, and co-op structure. See docs/legal-compliance.md.\n",
+	}
+
+	// --- L5 overlay (Phase 3, ADR-015) — one artifact set per the
+	// deployment's wireguard_overlay choice; no key material rendered. ---
+	switch cfg.Security.WireguardOverlay {
+	case "raw":
+		// Overlay /32s are carved from the top of the mesh /16
+		// (10.20.0.200/24); node mesh IPs live at .1-.10, so the
+		// overlay range never collides with them.
+		ovIP, err := serviceIP(cfg.Network.MeshSubnet, 200+nodeIndex(n.ID))
+		if err != nil {
+			ovIP = "10.20.0.201"
+		}
+		out["overlay/wg0.conf"] = h + overlay.WireGuardConfig(n.ID, ovIP, nil) +
+			"# Peers: add one [Peer] block per remote node with its PUBLIC key\n" +
+			"# (public keys are not secrets; exchange them out of band). The\n" +
+			"# installer validates this file with the overlay package; the\n" +
+			"# private key is substituted from /var/lib/ngpfi/secrets/wg0.key.\n"
+	case "tailscale":
+		out["overlay/tailscale-up.sh"] = h + overlay.TailscaleUpScript(n.ID, "/var/lib/ngpfi/secrets/tailscale.authkey", cfg.Network.MeshSubnet)
+	case "zerotier":
+		out["overlay/zerotier-join.sh"] = h + overlay.ZeroTierJoinScript(n.ID)
+	case "none", "":
+		// No overlay configured for this deployment.
 	}
 
 	switch target {
@@ -518,18 +544,216 @@ func combinedCompose(cfg *config.Config, n *config.Node) string {
 
 func mbnArtifacts(cfg *config.Config, n *config.Node) map[string]string {
 	h := header(n.ID, "mesh_backbone")
-	batman := h + "# BATMAN-adv Layer-2 mesh (HaLow radio).\n# interface: halow0 (802.11ah), mesh subnet " + cfg.Network.MeshSubnet + "\nbatman-adv:\n  interface: halow0\n  mesh_subnet: " + cfg.Network.MeshSubnet + "\n  gateway_mode: server\n"
-	halow := h + "# HaLow radio parameters (Morse Micro 802.11ah HAT).\nradio: halow\nband: sub-ghz\nbandwidth: 4MHz\ntxpower: 20dBm\n"
-	meshtastic := h + "# Meshtastic channel config (LoRa).\n# Long-range fallback under the Reticulum overlay (§7.2).\nchannel: ngpfi-mesh\npsk: <see /var/lib/ngpfi/secrets/meshtastic.psk>\nregion: US\n"
-	reticulum := h + "# Reticulum transport config.\n# Identity lives at " + cfg.Security.Reticulum.IdentityPath + " (0600, never logged).\n[reticulum]\ntransport_enabled = true\ninterfaces = lora, halow\n"
-	gate := h + "# Gate-node advertisement: this MBN advertises Internet reachability\n# to the mesh when it has an uplink. (Phase 3: BATMAN-adv gateway mode.)\ngate_advertise: true\n"
-	return map[string]string{
+	// Mesh IP: base + 1 + node index (mbn-01 -> .2, mbn-02 -> .3).
+	// The gateway holds .1 (firstHost); .200+ is the WireGuard overlay
+	// range, so MBN mesh IPs never collide with either.
+	idx := nodeIndex(n.ID)
+	meshIP, err := serviceIP(cfg.Network.MeshSubnet, 1+idx)
+	if err != nil {
+		meshIP = "10.20.0.2"
+	}
+	meshCIDR := meshIP + "/16"
+	identityPath := cfg.Security.Reticulum.IdentityPath
+	if identityPath == "" {
+		identityPath = "/var/lib/ngpfi/reticulum"
+	}
+	hasUplink := len(n.Uplinks) > 0
+	gwMode := "off"
+	gate := "false"
+	uplinks := "[]"
+	if hasUplink {
+		gwMode = "server"
+		gate = "true"
+		uplinks = "[" + strings.Join(n.Uplinks, ", ") + "]"
+	}
+
+	// --- BATMAN-adv (real batctl command set; there is no batctl config
+	// file — the mesh-up.sh script executes these lines, and the adapter
+	// test validates each line against batctl's command grammar) ---
+	batman := h + "# BATMAN-adv Layer-2 mesh over the HaLow radio (halow0).\n" +
+		"# There is no batctl config file: BATMAN-adv is driven by batctl\n" +
+		"# commands and sysfs. This file IS that command set; mesh-up.sh\n" +
+		"# executes it (operator step — the installer never activates it,\n" +
+		"# ADR-010). Interface config: /sys/class/net/bat0/ (see below).\n" +
+		"#\n" +
+		"# sysfs equivalents (what the commands below set):\n" +
+		"#   /sys/class/net/bat0/mesh/gw_mode         = " + gwMode + "\n" +
+		"#   /sys/class/net/bat0/mesh/orig_interval   = 1000\n" +
+		"#   /sys/class/net/bat0/mesh/hop_penalty     = 30\n" +
+		"#   /sys/class/net/bat0/mesh/gw_sel_class    = 20\n" +
+		"batctl if add halow0\n" +
+		"batctl gw_mode " + gwMode + "\n" +
+		"batctl orig_interval 1000\n" +
+		"batctl hop_penalty 30\n" +
+		"batctl gw_sel_class 20\n" +
+		"batctl multicast_mode 1\n"
+
+	// --- HaLow radio (Morse Micro 802.11ah HAT): `iw` mesh-point bring-up ---
+	halow := h + "# HaLow radio parameters (Morse Micro 802.11ah HAT, interface halow0).\n" +
+		"# Bring-up is standard `iw` mesh-point commands (executed by mesh-up.sh):\n" +
+		"#   iw dev halow0 set type mp\n" +
+		"#   iw dev halow0 mesh join ngpfi-mesh\n" +
+		"#   ip link set halow0 up\n" +
+		"#   ip addr add " + meshCIDR + " dev halow0\n" +
+		"interface: halow0\n" +
+		"mode: mesh-point\n" +
+		"mesh_id: ngpfi-mesh\n" +
+		"frequency_mhz: 915\n" +
+		"bandwidth_mhz: 4\n" +
+		"txpower_dbm: 20\n" +
+		"mesh_ip: " + meshCIDR + "\n"
+
+	// --- Meshtastic channel config (real export format; the adapter test
+	// builds real ChannelSettings + LoRaConfig protobufs from it) ---
+	meshtastic := h + "# Meshtastic channel config (LoRa, /dev/ttyUSB0).\n" +
+		"# Real Meshtastic export shape (channel_settings + lora_config).\n" +
+		"# The PSK is NEVER rendered: it lives in\n" +
+		"# /var/lib/ngpfi/secrets/meshtastic.psk (base64, 0600) and the\n" +
+		"# installer substitutes it at install time. Apply with the\n" +
+		"# meshtastic CLI once the PSK is in place (see\n" +
+		"# layers/l1-mesh/lora/README.md).\n" +
+		"channel_settings:\n" +
+		"  channel_num: 0\n" +
+		"  name: ngpfi-mesh\n" +
+		"  psk: <see /var/lib/ngpfi/secrets/meshtastic.psk>\n" +
+		"  uplink_enabled: false\n" +
+		"  downlink_enabled: false\n" +
+		"lora_config:\n" +
+		"  use_preset: true\n" +
+		"  modem_preset: LONG_FAST\n" +
+		"  region: US\n" +
+		"  hop_limit: 3\n" +
+		"  tx_power: 20\n" +
+		"  channel_num: 0\n" +
+		"device: /dev/ttyUSB0\n"
+
+	// --- Reticulum transport config (REAL Reticulum config file,
+	// configobj format — the same file rnsd reads; the adapter test
+	// parses it with RNS's own config parser). Two transports:
+	// LoRa via PipeInterface to the serial bridge, and the BATMAN-adv
+	// mesh itself via UDPInterface on bat0 (Reticulum rides the mesh
+	// as an IP transport). Identity: the node identity file (0600,
+	// generated by install-mbn.sh via rnid, never logged). ---
+	reticulum := h + "# Reticulum transport config — node " + n.ID + "\n" +
+		"# Real Reticulum config file (configobj format). Read by rnsd\n" +
+		"# (--config /etc/reticulum) and by any RNS program. The LoRa\n" +
+		"# transport is a PipeInterface to the serial bridge\n" +
+		"# (/usr/local/bin/ngpfi-lora-bridge, installed by install-mbn.sh);\n" +
+		"# in the sim the test substitutes the hub endpoint command for\n" +
+		"# that line — a config change only (ADR-005 adapter test).\n" +
+		"# Identity: " + identityPath + " (0600, never logged).\n" +
+		"[reticulum]\n" +
+		"enable_transport = yes\n" +
+		"share_instance = yes\n" +
+		"instance_name = " + n.ID + "\n" +
+		"\n" +
+		"[logging]\n" +
+		"loglevel = 4\n" +
+		"\n" +
+		"[interfaces]\n" +
+		"  [[LoRa Pipe Interface]]\n" +
+		"    type = PipeInterface\n" +
+		"    enabled = yes\n" +
+		"    command = /usr/local/bin/ngpfi-lora-bridge --device /dev/ttyUSB0 --baud 115200\n" +
+		"\n" +
+		"  [[Mesh UDP Interface]]\n" +
+		"    type = UDPInterface\n" +
+		"    enabled = yes\n" +
+		"    device = bat0\n" +
+		"    port = 4242\n"
+
+	// --- Gate-node advertisement (BATMAN-adv gw_mode; ADR-014): any MBN
+	// with an uplink advertises Internet reachability to the mesh. ---
+	gateConf := h + "# Gate-node advertisement: this MBN " +
+		map[bool]string{true: "HAS", false: "has NO"}[hasUplink] + " an uplink" +
+		map[bool]string{true: " (" + strings.Join(n.Uplinks, ", ") + ")", false: ""}[hasUplink] + ",\n" +
+		"# so it " + map[bool]string{true: "ADVERTISES", false: "does NOT advertise"}[hasUplink] +
+		" Internet reachability to the mesh (batctl gw_mode " + gwMode + ").\n" +
+		"gate_advertise: " + gate + "\n" +
+		"uplinks: " + uplinks + "\n" +
+		"batman_gw_mode: " + gwMode + "\n"
+
+	// --- Mesh bring-up script (operator step; installer never runs it) ---
+	meshUp := "#!/bin/sh\n" + h + "# Mesh bring-up — node " + n.ID + " (OPERATOR STEP).\n" +
+		"# The installer installs this script and validates it; it NEVER runs it (ADR-010).\n" +
+		"# Run by hand after provisioning: sh /etc/ngpfi/" + n.ID + "/mesh-up.sh\n" +
+		"#   1. HaLow interface up + mesh join (halow.conf)\n" +
+		"#   2. BATMAN-adv: batctl if add halow0 + gw_mode (batman-adv.conf)\n" +
+		"#   3. Reticulum: rnsd --config /etc/reticulum (identity already generated)\n" +
+		"set -eu\n" +
+		"command -v iw >/dev/null 2>&1 || { echo \"iw not found (HaLow HAT tooling missing)\" >&2; exit 1; }\n" +
+		"command -v batctl >/dev/null 2>&1 || { echo \"batctl not found (BATMAN-adv tooling missing)\" >&2; exit 1; }\n" +
+		"iw dev halow0 set type mp\n" +
+		"iw dev halow0 mesh join ngpfi-mesh\n" +
+		"ip link set halow0 up\n" +
+		"ip addr add " + meshCIDR + " dev halow0\n" +
+		"batctl if add halow0\n" +
+		"batctl gw_mode " + gwMode + "\n" +
+		"batctl orig_interval 1000\n" +
+		"batctl hop_penalty 30\n" +
+		"batctl gw_sel_class 20\n" +
+		"batctl multicast_mode 1\n" +
+		"echo \"mesh up: " + n.ID + " on halow0 (" + meshCIDR + "), BATMAN-adv gw_mode " + gwMode + "\"\n"
+
+	// --- Reticulum systemd unit (installed, NOT enabled — ADR-010) ---
+	rnsdUnit := h + "# Reticulum transport daemon (rnsd). Installed but NOT enabled\n" +
+		"# (ADR-010): enable with `systemctl enable --now ngpfi-reticulum.service`\n" +
+		"# once the identity is generated and the config is in /etc/reticulum.\n" +
+		"# The ExecStart path is rewritten by install-mbn.sh when rnsd lives\n" +
+		"# elsewhere (pip --user installs put it in ~/.local/bin/rnsd).\n" +
+		"[Unit]\nDescription=NGP-FI Reticulum transport (rnsd)\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/rnsd --config /etc/reticulum\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
+	// --- L5 overlay (Phase 3, ADR-015) — MBNs join the same overlay as the
+	// gateway; no key material rendered. Mirrors gatewayArtifacts: the
+	// overlay kind comes from security.wireguard_overlay, and `ngpfi apply`
+	// places the artifact under etc/ngpfi/<node-id>/overlay/. ---
+	out := map[string]string{
 		"batman-adv.conf":         batman,
 		"halow.conf":              halow,
 		"meshtastic-channel.yaml": meshtastic,
 		"reticulum.conf":          reticulum,
-		"gate-advertisement.conf": gate,
+		"gate-advertisement.conf": gateConf,
+		"mesh-up.sh":              meshUp,
+		"ngpfi-reticulum.service": rnsdUnit,
 	}
+	switch cfg.Security.WireguardOverlay {
+	case "raw":
+		// Overlay /32s are carved from the top of the mesh /16
+		// (10.20.0.200/24); node mesh IPs live at .1-.10, so the
+		// overlay range never collides with them.
+		ovIP, err := serviceIP(cfg.Network.MeshSubnet, 200+idx)
+		if err != nil {
+			ovIP = "10.20.0.201"
+		}
+		out["overlay/wg0.conf"] = h + overlay.WireGuardConfig(n.ID, ovIP, nil) +
+			"# Peers: add one [Peer] block per remote node with its PUBLIC key\n" +
+			"# (public keys are not secrets; exchange them out of band). The\n" +
+			"# installer validates this file with the overlay package; the\n" +
+			"# private key is substituted from /var/lib/ngpfi/secrets/wg0.key.\n"
+	case "tailscale":
+		out["overlay/tailscale-up.sh"] = h + overlay.TailscaleUpScript(n.ID, "/var/lib/ngpfi/secrets/tailscale.authkey", cfg.Network.MeshSubnet)
+	case "zerotier":
+		out["overlay/zerotier-join.sh"] = h + overlay.ZeroTierJoinScript(n.ID)
+	case "none", "":
+		// No overlay configured for this deployment.
+	}
+	return out
+}
+
+// nodeIndex returns the numeric suffix of a node id (mbn-01 -> 1,
+// gn-02 -> 2); 0 when there is none.
+func nodeIndex(id string) int {
+	i := len(id)
+	for i > 0 && id[i-1] >= '0' && id[i-1] <= '9' {
+		i--
+	}
+	if i == len(id) {
+		return 0
+	}
+	n, err := strconv.Atoi(id[i:])
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 func controllerArtifacts(cfg *config.Config, n *config.Node) map[string]string {

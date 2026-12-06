@@ -1,0 +1,44 @@
+# NGP-FI — NYC Wi-Fi gateway example (Phase 2, ADR-012)
+# A gateway with the NYC free mesh Wi-Fi optimizer enabled: the Wi-Fi
+# client interface (wlan0) attaches to NYC Mesh / LinkNYC networks as a
+# P1-class source alongside DePIN. No SSID or credential is in this
+# file: network blocks live in /var/lib/ngpfi/secrets/wifi-client.conf
+# (0600), and portal credentials (if auto-auth is ever enabled) in a
+# separate secret file referenced by path only.
+version: 1
+network:
+  mesh_subnet: 10.20.0.0/16
+  client_pool: 10.20.10.0/24
+  service_subnet: 10.20.20.0/24
+  mgmt_subnet: 10.20.99.0/24
+  dns:
+    local_domain: mesh.local
+    upstream: [system]
+nodes:
+  - id: gn-01
+    role: gateway
+    hardware: legacy-pc
+    uplinks: [depin, tvws, cellular, lora]
+    interfaces: {wan: eth0, lan: eth1, mesh: eth2, mgmt: eth3, wlan: wlan0}
+    radios: [wifi]
+uplink:
+  failover: strict-priority
+  probe_interval_s: 30
+  down_threshold: 3
+  up_threshold: 5
+  dtn_on_p4: true
+  optimizer:
+    enabled: true
+    wifi_interface: wlan0
+    portal_auto_auth: false
+  providers:
+    depin: {adapter: mock}
+    tvws: {adapter: mock}
+    cellular: {adapter: mock, interface: wwan0}
+    lora: {adapter: mock, device: /dev/ttyUSB0}
+security:
+  reticulum: {enabled: true, identity_path: /var/lib/ngpfi/reticulum}
+  firewall_default: deny
+  wireguard_overlay: tailscale
+power:
+  mode: none
