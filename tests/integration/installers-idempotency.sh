@@ -144,4 +144,17 @@ if [ ! -x "$SB/edge/var/lib/ngpfi/services/termux/proot-profile.sh" ]; then
     fail=1
 fi
 
+# --- Phase 5: controller provisioning (inventory, dashboards,
+#     alert rules, Grafana provisioning, controller service) ---
+check_tree install-controller.sh config/examples/full-five-node.yaml ctrl \
+    var/lib/ngpfi/inventory/inventory.json \
+    var/lib/ngpfi/inventory/playbook.yml \
+    var/lib/ngpfi/dashboards/ngpfi-uplink.json \
+    var/lib/ngpfi/dashboards/ngpfi-dtn-deadmesh.json \
+    etc/prometheus/rules.d/ngpfi.yml \
+    etc/grafana/provisioning/datasources/ngpfi.yaml \
+    etc/grafana/provisioning/dashboards/ngpfi.yaml \
+    etc/systemd/system/ngpfi-controller.service \
+    etc/ngpfi/ngpfi.yaml || fail=1
+
 exit "$fail"

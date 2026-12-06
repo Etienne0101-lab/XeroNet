@@ -1,8 +1,8 @@
 # API — NGP-FI CLI daemon + web UI
 
-> **Status: Phase 0 scope stub.** The daemon and web UI land in Phase 5.
-> This file records the intended shape so Phase 5 implements against a
-> frozen contract, not a fresh design.
+> **Status: Phase 5: implemented.** The daemon, REST API, and web
+> UI below are built and tested. The services/logs/doctor rows are
+> deferred to Phase 6 (404, not stubs); token auth is Phase 6.
 
 ## Principles
 
@@ -15,26 +15,40 @@
 - Exit-code semantics map to HTTP: 0 → 200, 2 → 422, 3 → 412, 4 → 200
   with `"status": "degraded"`.
 
-## Endpoints (planned, Phase 5)
+## Endpoints (Phase 5 — implemented unless marked Deferred)
 
-| Method | Path | CLI equivalent |
-|---|---|---|
-| GET | `/api/v1/version` | `ngpfi version` |
-| GET | `/api/v1/health` | `ngpfi health` |
-| GET | `/api/v1/uplink/status` | `ngpfi uplink status` |
-| POST | `/api/v1/uplink/failover` `{"tier": "p2", "sticky": false}` | `ngpfi uplink failover` |
-| GET | `/api/v1/mesh/peers` | `ngpfi mesh peers` |
-| GET | `/api/v1/dtn/queue` | `ngpfi dtn queue` |
-| POST | `/api/v1/dtn/flush` | `ngpfi dtn flush` |
-| GET | `/api/v1/services` | `ngpfi services list` |
-| POST | `/api/v1/services/{name}/start` | `ngpfi services start` |
-| POST | `/api/v1/services/{name}/stop` | `ngpfi services stop` |
-| GET | `/api/v1/logs?layer=L4` | `ngpfi logs` |
-| GET | `/api/v1/doctor` | `ngpfi doctor` |
-| GET | `/metrics` | Prometheus exposition format — **live since Phase 4** (daemon, loopback, default `127.0.0.1:9100`; DTN queue depth + oldest age + enqueued/flushed counters). The REST endpoints above are still Phase 5. |
+| Method | Path | CLI equivalent | Status |
+|---|---|---|---|
+| GET | `/api/v1/version` | `ngpfi version` | Implemented (Phase 5) |
+| GET | `/api/v1/health` | `ngpfi health` | Implemented (Phase 5) |
+| GET | `/api/v1/uplink/status` | `ngpfi uplink status` | Implemented (Phase 5) |
+| POST | `/api/v1/uplink/failover` `{"tier": "p2", "sticky": false}` | `ngpfi uplink failover` | Implemented (Phase 5) |
+| GET | `/api/v1/mesh/peers` | `ngpfi mesh peers` | Implemented (Phase 5) |
+| GET | `/api/v1/dtn/queue` | `ngpfi dtn queue` | Implemented (Phase 5) |
+| POST | `/api/v1/dtn/flush` | `ngpfi dtn flush` | Implemented (Phase 5) |
+| GET | `/api/v1/optimizer/status` | `ngpfi optimizer status` | Implemented (Phase 5) |
+| GET | `/api/v1/deadmesh/status` | `ngpfi deadmesh status` | Implemented (Phase 5) |
+| GET | `/api/v1/alerts` | `ngpfi controller alerts` | Implemented (Phase 5) |
+| GET | `/api/v1/controller/inventory` | `ngpfi controller inventory` | Implemented (Phase 5) |
+| GET | `/api/v1/ha/status` | `ha-state.json` | Implemented (Phase 5) |
+| GET | `/api/v1/openapi.yaml` | — | Implemented (Phase 5) |
+| GET | `/api/v1/services` | `ngpfi services list` | Deferred (Phase 6) — 404 |
+| POST | `/api/v1/services/{name}/start` | `ngpfi services start` | Deferred (Phase 6) — 404 |
+| POST | `/api/v1/services/{name}/stop` | `ngpfi services stop` | Deferred (Phase 6) — 404 |
+| GET | `/api/v1/logs?layer=L4` | `ngpfi logs` | Deferred (Phase 6) — 404 |
+| GET | `/api/v1/doctor` | `ngpfi doctor` | Deferred (Phase 6) — 404 |
+| GET | `/metrics` | Prometheus exposition format — **live since Phase 4** (daemon, loopback, default `127.0.0.1:9100`; DTN queue depth + oldest age + enqueued/flushed counters). Phase 5 adds the §4 `ngpfi_*` series on the same endpoint (see `docs/architecture.md`). | Implemented |
+
+The web UI is served at `/` (static SPA, embedded in the binary,
+no Node/build step): five sections — Uplink, Optimizer, DTN,
+Deadmesh, Alerts — polling the API every 5 s. A failed fetch renders
+"unavailable (daemon state: <error>)" per section.
 
 ## OpenAPI spec
 
-The full OpenAPI 3.1 spec is generated from the daemon implementation in
-Phase 5 and published here as `openapi.yaml`. It does not exist yet;
-do not treat the table above as the spec.
+The full OpenAPI 3.1 spec is published here as `openapi.yaml`
+(hand-written minimal spec, exact handler shapes only — there is no
+framework to generate from, and a hand-written spec that matches the
+handlers line-for-line is more honest than a generated one that
+drifts). It is pinned byte-identical to the spec embedded in the
+binary by `cli/internal/api/api_test.go`.

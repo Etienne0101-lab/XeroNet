@@ -108,6 +108,11 @@ func gatewayDest(artifact string) string {
 		return filepath.Join("etc", "ngpfi", "policy-routing.conf")
 	case "prometheus.yml":
 		return filepath.Join("etc", "ngpfi", "prometheus.yml")
+	case "keepalived.conf":
+		// keepalived reads /etc/keepalived/keepalived.conf by
+		// default; the rendered unit passes -f with the same path
+		// (Phase 5, ADR-025). It must NOT land under /etc/ngpfi.
+		return filepath.Join("etc", "keepalived", "keepalived.conf")
 	case "jurisdiction-note.txt":
 		return filepath.Join("etc", "ngpfi", "jurisdiction-note.txt")
 	default:

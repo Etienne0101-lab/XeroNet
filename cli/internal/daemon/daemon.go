@@ -46,8 +46,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"ngpfi/cli/internal/api"
 	"ngpfi/cli/internal/config"
 	"ngpfi/cli/internal/deadmesh"
 	"ngpfi/cli/internal/dtn"
@@ -55,6 +57,7 @@ import (
 	"ngpfi/cli/internal/optimizer"
 	"ngpfi/cli/internal/prober"
 	"ngpfi/cli/internal/routing"
+	"ngpfi/cli/internal/webui"
 )
 
 // Config for one daemon run.
@@ -75,6 +78,9 @@ type Config struct {
 	DeadmeshListen  string        // "" = 127.0.0.1:1080 default
 	DTNFlushInterval time.Duration // 0 = 60s default
 	HookScript      string        // "" = NGPFI_DTN_HOOK, then /usr/local/lib/ngpfi/dtn-hook.sh, then inline fallback
+	// Phase 5 (ADR-023/029).
+	Controller bool   // enable the controller loop (inventory, health aggregation, alerting) + inventory/HA API endpoints
+	NodeID     string // this host's node id (NGPFI_NODE_ID / --node-id); "" = unknown — health attributes probe-state to the single gateway, if any
 }
 
 // services is the Phase 4 service set the daemon owns: the DTN store +
@@ -208,7 +214,7 @@ func Run(ctx context.Context, cfg Config) error {
 				stats.Total, stats.Depth[dtn.PriorityInteractive], stats.Depth[dtn.PriorityBulk], stats.Depth[dtn.PriorityBackground])
 		}
 	}
-	metricsSrv := startMetrics(cfg, lg, svc)
+	metricsSrv := startHTTPServer(cfg, lg, svc, depCfg)
 	if metricsSrv != nil {
 		defer metricsSrv.Close()
 	}
@@ -224,6 +230,9 @@ func Run(ctx context.Context, cfg Config) error {
 	p1Score := 0.0
 	wifiID := ""
 	attached := ""
+	// Controller loop state (Phase 5, ADR-023/026): created once,
+	// ticked after every probe cycle when --controller is set.
+	ctrlLoop := newControllerLoop()
 	// Reconcile the routing driver with the loaded state at startup:
 	// a rebooted daemon must re-assert the active path even when the
 	// tier has not changed (the kernel/model hold no memory of it).
@@ -333,6 +342,12 @@ func Run(ctx context.Context, cfg Config) error {
 		ps := buildProbeState(state, probes, p1Source, p1Score, now)
 		if err := writeJSON(filepath.Join(cfg.StateDir, "probe-state.json"), ps); err != nil {
 			lg.Printf("WARNING: cannot persist probe state: %v", err)
+		}
+
+		// --- Phase 5 controller tick: alert evaluation over the
+		// state files this cycle just wrote (ADR-023/026). ---
+		if cfg.Controller {
+			ctrlLoop.tick(cfg, lg, svc)
 		}
 
 		select {
@@ -536,21 +551,23 @@ func (s *services) stopBridge() {
 	s.lg.Printf("deadmesh bridge stopped (drained)")
 }
 
-// startMetrics serves GET /metrics on loopback (ADR-022). The address
-// comes from cfg.MetricsAddr; "" disables the endpoint (the default
-// 127.0.0.1:9100 — the address rendered prometheus.yml scrapes — is
-// set by cmdDaemon, not here, so a Config built without the field
-// gets no metrics server). Callers that need an ephemeral port pass
-// "127.0.0.1:0". The actual bound address is written to
-// <state-dir>/metrics-addr. A bind failure is logged, never fatal.
-func startMetrics(cfg Config, lg *log.Logger, svc *services) *http.Server {
+// startHTTPServer serves GET /metrics on loopback (ADR-022/027) and,
+// since Phase 5, the REST API + embedded web UI on the same mux
+// (ADR-024). The address comes from cfg.MetricsAddr; "" disables the
+// endpoint (the default 127.0.0.1:9100 — the address rendered
+// prometheus.yml scrapes — is set by cmdDaemon, not here, so a Config
+// built without the field gets no HTTP server). Callers that need an
+// ephemeral port pass "127.0.0.1:0". The actual bound address is
+// written to <state-dir>/metrics-addr. A bind failure is logged,
+// never fatal.
+func startHTTPServer(cfg Config, lg *log.Logger, svc *services, depCfg *config.Config) *http.Server {
 	addr := cfg.MetricsAddr
 	if addr == "" {
 		return nil
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		lg.Printf("WARNING: /metrics endpoint failed to bind %s (%v) — metrics unavailable", addr, err)
+		lg.Printf("WARNING: HTTP endpoint failed to bind %s (%v) — metrics/API/UI unavailable", addr, err)
 		return nil
 	}
 	actual := ln.Addr().String()
@@ -559,23 +576,37 @@ func startMetrics(cfg Config, lg *log.Logger, svc *services) *http.Server {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		var b strings.Builder
 		if svc == nil || svc.store == nil {
-			http.Error(w, "dtn store unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		text, err := svc.store.MetricsText()
-		if err != nil {
+			// ADR-027: a missing DTN store must not fail the scrape —
+			// the uplink/optimizer panels must survive a DTN outage.
+			// The non-DTN series below still return 200.
+			b.WriteString("# ngpfi: dtn store unavailable (DTN series omitted)\n")
+		} else if text, err := svc.store.MetricsText(); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
+		} else {
+			b.WriteString(text)
 		}
+		b.WriteString(collectMetrics(cfg.StateDir, svc))
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		_, _ = w.Write([]byte(text))
+		_, _ = w.Write([]byte(b.String()))
 	})
+	// Phase 5 (ADR-024): the REST API + embedded web UI on the same
+	// mux and address. The API reads the same state files the
+	// controller loop writes; the UI is static (no Node, no CDN).
+	probeInterval := cfg.ProbeInterval
+	if probeInterval <= 0 {
+		probeInterval = 30 * time.Second
+	}
+	apiSrv := api.New(cfg.StateDir, depCfg, cfg.Controller, cfg.NodeID, probeInterval)
+	mux.Handle("/api/v1/", apiSrv.Handler())
+	mux.Handle("/", webui.Handler())
 	srv := &http.Server{Handler: mux}
 	go func() {
 		_ = srv.Serve(ln)
 	}()
-	lg.Printf("/metrics listening on %s", actual)
+	lg.Printf("HTTP server listening on %s (metrics + API + UI)", actual)
 	return srv
 }
 

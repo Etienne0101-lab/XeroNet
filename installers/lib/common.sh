@@ -16,6 +16,10 @@ NGPFI_LOG="${NGPFI_LOG:-/var/log/ngpfi-install.log}"
 NGPFI_CONFIG="${NGPFI_CONFIG:-}"
 NGPFI_IMAGE="${NGPFI_IMAGE:-}"
 NGPFI_IMAGE_SHA256="${NGPFI_IMAGE_SHA256:-}"
+# Files actually written by this run (copy/write-if-changed only;
+# dry-run never increments it). Installers log "$NGPFI_CHANGED
+# changed" at the end so idempotency is visible in the log.
+NGPFI_CHANGED=0
 
 ngpfi_log()  { printf '[ngpfi] %s\n' "$*" ; }
 ngpfi_warn() { printf '[ngpfi] WARN: %s\n' "$*" >&2 ; }
@@ -136,6 +140,7 @@ ngpfi_write_if_changed() {
     mkdir -p "$(dirname "$file")"
     cp "$tmp" "$file"
     rm -f "$tmp"
+    NGPFI_CHANGED=$((NGPFI_CHANGED + 1))
 }
 
 # Idempotent file copy: only copies when bytes differ.
@@ -151,6 +156,7 @@ ngpfi_copy_if_changed() {
     ngpfi_backup "$dst"
     mkdir -p "$(dirname "$dst")"
     cp -a "$src" "$dst"
+    NGPFI_CHANGED=$((NGPFI_CHANGED + 1))
 }
 
 # Validate an OpenWrt UCI bundle: every non-empty, non-comment line must

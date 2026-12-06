@@ -1,8 +1,9 @@
 # Operations Runbook — NGP-FI
 
-> **Status: Phase 4.** The failover daemon, optimizer, DTN queue +
-> deadmesh procedures below are built. Gateway failover (Phase 5)
-> lands with its phase.
+> **Status: Phase 5.** The failover daemon, optimizer, DTN queue +
+> deadmesh, gateway HA, and controller plane procedures below are
+> built. The deferred API rows (services, logs, doctor) and token
+> auth land in Phase 6.
 
 ## Uplink failover daemon (built, Phase 2)
 
@@ -71,10 +72,84 @@
   automatic capture of failed IP traffic are NOT built — do not
   promise them to an operator.
 
-## Gateway failover (Phase 5)
+## Gateway failover (built, Phase 5 — ADR-025)
 
-- VRRP/keepalived standby promotion (target: within 10 s). Procedure
-  lands with the `gateway-ha` topology.
+- VRRP/keepalived standby promotion within 10 s (hard gate, measured
+  3.67–3.68 s by the sim on the rendered `keepalived.conf`).
+- Procedure: kill the MASTER (`systemctl stop ngpfi-keepalived` on
+  gn-01, or power it off) → watch the `HAPromotion` alert fire
+  (info) and `ngpfi_ha_master` move to gn-02
+  (`curl <metrics-addr>/metrics | grep ngpfi_ha_master`, or the
+  "NGP-FI uplink state" Grafana dashboard) → gn-01 returns and
+  preempts (higher priority 100 retakes the VIP; watch
+  `HAPromotion` fire again and `ha-state.json` on gn-01 say
+  MASTER).
+- `ha-state.json` lives in the state dir on each gateway (written
+  by `ngpfi-ha-notify` on every keepalived transition); a stale
+  file means keepalived has not transitioned since the daemon
+  started — check `keepalived -t -f /etc/keepalived/keepalived.conf`
+  and the VRRP multicast nftables rule (`ip protocol 112 accept`
+  on mesh) before assuming the election is broken.
+- Sandbox honesty: the 10 s number is proven by the sim measurement
+  on the rendered conf + `keepalived -t` validation. It is NOT a
+  proof of real multicast election, real VIP takeover on an
+  interface, real `notify_*` execution under keepalived, or
+  keepalived's behaviour under packet loss — those need real
+  hardware (Phase 6).
+
+## Controller plane (built, Phase 5 — ADR-023/026/029)
+
+- Daily check: `ngpfi controller health` (exit 0 ok / 4 degraded),
+  `GET /api/v1/alerts` (or the web UI Alerts section), and the
+  Grafana "NGP-FI uplink state" dashboard. A degraded overall with
+  a remote node `unreachable` means no mesh evidence for that node
+  — expected without an agent protocol (Phase 6), not a failure.
+- Alert triage — what each alert means, what to check first, when
+  it clears:
+  - `GatewayDown` (critical, Prometheus-only): the controller's
+    Prometheus has not scraped a gateway (`up{job="ngpfi-gateway"}
+    == 0`). Check the gateway is up, the daemon is running, and
+    `--metrics-addr <mgmt-ip>:9100` + the 9100/tcp nftables rule
+    are in place. It NEVER fires from the daemon — if you only
+    watch `alerts.json`, you will never see it; check Prometheus.
+  - `UplinkTierDown` (warning, 90 s): one tier unhealthy for 90 s.
+    Check `ngpfi uplink status` for that tier's latency/fail
+    count, then the tier itself (DePIN gateway, TVWS link,
+    cellular modem). Clears when the tier is healthy again.
+  - `AllUplinksDown` (critical, 90 s): no tier healthy. The
+    gateway is on P4 (DTN + deadmesh). Check every tier, then the
+    DTN queue depth (`ngpfi dtn queue`) — bundles queue until an
+    uplink returns. Clears on recovery; the daemon flushes the
+    queue on uplink-up.
+  - `DTNBacklogHigh` (warning, 5 m, >100 bundles): the queue is
+    growing faster than it drains. Check the uplink is really up
+    and the flush timer is running; flush by hand
+    (`ngpfi dtn flush`) if the timer is stuck.
+  - `DTNOldestBundleStale` (warning, 5 m, oldest >3600 s): a
+    bundle has waited over an hour. Check the same as
+    `DTNBacklogHigh`; a single stuck bundle blocks nothing (flush
+    stops at the first transport error — read
+    `dtn-deliveries.jsonl` for the failing destination).
+  - `DeadmeshActiveWhileUplinkUp` (critical, 5 m): the bridge is
+    up while a tier is healthy — a policy violation. Stop the
+    bridge (`ngpfi deadmesh status`, then stop the unit) and check
+    why it started outside P4; the daemon starts it only on P4.
+  - `HAPromotion` (info, 0 s): a VRRP promotion happened. See
+    "Gateway failover" above — expected on MASTER loss and on
+    MASTER return (preempt).
+  - `OptimizerNoCandidates` (warning, 10 m): no eligible NYC
+    Wi-Fi candidate for 10 m. Check `ngpfi optimizer status` —
+    portal present, signal, or bandwidth is the usual cause (see
+    the optimizer procedure above).
+- `GatewayDown` only fires in Prometheus, never from the daemon
+  (`alerts.json` / `ngpfi.log` / webhook). Say so plainly to
+  anyone watching only the daemon: a silent gateway is invisible
+  to the daemon's evaluator by design.
+- DTN backlog procedure: see "DTN queue + deadmesh" above.
+- Optimizer portal procedure: see "NYC Wi-Fi optimizer" above.
+- Webhook (optional): set `NGPFI_ALERT_WEBHOOK=<url>` on the
+  controller daemon; it POSTs `alerts.json` only when the firing
+  set changes. No auth headers in Phase 5; no retries.
 
 ## Battery swelling response (Phase 1)
 

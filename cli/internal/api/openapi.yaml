@@ -1,0 +1,177 @@
+openapi: 3.1.0
+info:
+  title: NGP-FI REST API
+  description: |
+    Phase 5 REST API served by the NGP-FI daemon on the same address as
+    /metrics (default 127.0.0.1:9100). Every endpoint returns the frozen
+    envelope {"status": "ok"|"degraded"|"error", "data": {...},
+    "message": "..."}; the exit-code to HTTP mapping is 0 -> 200,
+    2 -> 422, 3 -> 412, 4 -> 200 + "status": "degraded". No auth in
+    Phase 5: loopback by default, MGMT VLAN only behind the nftables
+    allow rule otherwise (ADR-024). The four deferred rows are listed
+    under x-ngpfi-deferred — they return 404, they are not implemented.
+  version: 0.6.0-phase5
+servers:
+  - url: http://127.0.0.1:9100
+    description: Daemon HTTP server (metrics + API + UI)
+paths:
+  /api/v1/version:
+    get:
+      summary: Binary + runtime version
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+  /api/v1/health:
+    get:
+      summary: Aggregated deployment health (controller.Aggregate)
+      responses:
+        '200':
+          description: OK (status degraded when any node is not ok)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+  /api/v1/uplink/status:
+    get:
+      summary: Uplink tier state (same data as `ngpfi uplink status --json`)
+      responses:
+        '200':
+          description: OK (status degraded when no uplink state exists yet)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+  /api/v1/uplink/failover:
+    post:
+      summary: Manual failover (same transition as `ngpfi uplink failover <tier>`)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tier]
+              properties:
+                tier:
+                  type: string
+                  enum: [p1, p2, p3, p4]
+                sticky:
+                  type: boolean
+                  default: false
+      responses:
+        '200':
+          description: Failover recorded; the daemon applies it within one probe interval
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+        '422':
+          description: Invalid tier
+  /api/v1/mesh/peers:
+    get:
+      summary: Merged BATMAN-adv + Reticulum peer table
+      responses:
+        '200':
+          description: OK (status degraded when no mesh state exists)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+  /api/v1/dtn/queue:
+    get:
+      summary: DTN queue state (same data as `ngpfi dtn queue --json`)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+  /api/v1/dtn/flush:
+    post:
+      summary: Flush queued DTN bundles now (SinkTransport; stops at first transport error)
+      responses:
+        '200':
+          description: Flushed; data is {"flushed": n, "ids": [...]}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+        '500':
+          description: Flush stopped at a transport error; data still reports the flushed count
+  /api/v1/optimizer/status:
+    get:
+      summary: Optimizer state (same data as `ngpfi optimizer status --json`)
+      responses:
+        '200':
+          description: OK (status degraded when no optimizer state exists yet)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+  /api/v1/deadmesh/status:
+    get:
+      summary: Deadmesh SOCKS5 bridge state
+      responses:
+        '200':
+          description: OK (status degraded when no deadmesh state exists yet)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+  /api/v1/alerts:
+    get:
+      summary: Firing alerts (controller loop output, alerts.json)
+      responses:
+        '200':
+          description: OK (status degraded when the controller loop has not run)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+  /api/v1/controller/inventory:
+    get:
+      summary: Deployment inventory (controller only)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+        '412':
+          description: Controller loop not enabled, or no deployment config loaded
+  /api/v1/ha/status:
+    get:
+      summary: Current VRRP state (ha-state.json)
+      responses:
+        '200':
+          description: OK (status degraded when no VRRP transition has been observed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+components:
+  schemas:
+    Envelope:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded, error]
+        data:
+          type: object
+          description: Endpoint-specific payload (see the handler code for the exact shape)
+        message:
+          type: string
+x-ngpfi-deferred:
+  - GET /api/v1/services
+  - POST /api/v1/services/{name}/start
+  - POST /api/v1/services/{name}/stop
+  - GET /api/v1/logs
+  - GET /api/v1/doctor

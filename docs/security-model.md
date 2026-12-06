@@ -40,6 +40,10 @@ UNTRUSTED ──► Uplink ──► GATEWAY ──► Mesh (semi-trusted) ─�
   (telnet), default credentials, disabled encryption (where checkable).
 - `ngpfi validate` fails on `resale: true` without
   `legal.authorization_ref`.
+- The Phase 5 API/UI is loopback by default and unauthenticated;
+  token auth is Phase 6. Non-loopback binds are MGMT-VLAN-only
+  behind the nftables rule (9100/tcp + 22/tcp from the MGMT subnet
+  only).
 
 ## Audit checklist (Phase 6)
 

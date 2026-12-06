@@ -141,7 +141,20 @@ def main():
     peers_lock = threading.Lock()
     link_done = threading.Event()
     echo_done = threading.Event()
+    link_closed = threading.Event()
     link_obj = {"link": None, "sent_at": None, "payload": None}
+    # Last time the responder received a link packet. The responder
+    # must stay alive for the initiator's retries: the LoRa link
+    # drops ~5% of frames, so the first echo is sometimes lost (or
+    # the initiator's link closes before it arrives), and the
+    # initiator retries on a ~30-35 s cycle. The old 10 s exit timer
+    # (started on the first echo) killed the responder before a
+    # retry could reach it, so attempts 3-5 were doomed — observed
+    # 2026-12-06 run 2: responder echoed once and exited, the
+    # initiator's retries found no peer. Now the responder exits
+    # only after 75 s with no link packet (longer than one retry
+    # cycle), so a retry always finds a live peer that re-echoes.
+    last_packet_at = {"t": 0.0}
 
     def on_announce(destination_hash, announced_identity, app_data):
         if destination_hash == dest.hash:
@@ -151,6 +164,9 @@ def main():
                                              "last_seen": time.time()}
         print(f"reticulum_node {args.node_id}: heard announce {destination_hash.hex()[:16]}...",
               flush=True)
+        # Persist on every announce, not only at link time: an announce
+        # is a heard peer whether or not a link ever follows.
+        write_reticulum_peers()
 
     RNS.Transport.register_announce_handler(AnnounceHandler(on_announce))
 
@@ -182,17 +198,28 @@ def main():
         result["peer_hash"] = link.destination.hash.hex()
         link.set_packet_callback(on_link_packet)
         link_done.set()
+        link_closed.clear()
+        # The link destination IS a peer even if its announce never
+        # arrived (frames are dropped to loss on the LoRa link: this
+        # run dropped 3 of 15, and the initiator linked without ever
+        # hearing the responder's announce). Record it, then persist.
+        with peers_lock:
+            if link.destination.hash.hex() not in peers:
+                peers[link.destination.hash.hex()] = {"identity": None,
+                                                      "last_seen": time.time()}
         write_reticulum_peers()
 
     def on_link_packet(message, packet):
         print(f"reticulum_node {args.node_id}: link packet ({len(message)} bytes)", flush=True)
         if args.role == "responder":
-            # Echo it back over the same link.
+            # Echo it back over the same link. Every packet refreshes
+            # the quiet timer (see last_packet_at): the responder
+            # stays alive for the initiator's retries, it does not
+            # exit 10 s after the first echo.
+            last_packet_at["t"] = time.time()
             RNS.Packet(link_obj["link"], message).send()
             result["echo"] = True
             save_result()
-            # Let the echo traverse the slow LoRa link before exiting.
-            threading.Timer(10, stop.set).start()
         elif args.role == "initiator":
             if link_obj["payload"] is not None and message == link_obj["payload"]:
                 result["echo"] = True
@@ -203,8 +230,18 @@ def main():
 
     def on_link_closed(link):
         print(f"reticulum_node {args.node_id}: link closed", flush=True)
+        # Only the CURRENT link's close matters: a stale close from
+        # a previous attempt must not clear the new link's events.
+        if link is not link_obj["link"]:
+            return
         if not echo_done.is_set() and args.role == "initiator":
             link_done.clear()
+            # The echo cannot arrive on a closed link. Wake the echo
+            # wait immediately instead of burning the full 90 s on a
+            # dead link while the responder's quiet clock runs out
+            # (observed 2026-12-06: the 90 s wait let the responder
+            # exit before the retry, so attempts 3-5 found no peer).
+            link_closed.set()
 
     dest.set_link_established_callback(on_link_established)
 
@@ -223,11 +260,16 @@ def main():
             return 0
 
         if args.role == "responder":
-            # Wait until we echoed AND the echo has had time to cross
-            # the slow LoRa link (the packet callback starts a 10 s
-            # timer that sets `stop`; exiting earlier would kill our
-            # PipeInterface endpoint before the echo is forwarded).
+            # Wait until we echoed AND the link has been quiet for
+            # 75 s (longer than one initiator retry cycle, ~35 s):
+            # the initiator is done (it exits on echo receipt) or
+            # gone (deadline). Exiting earlier would kill our
+            # PipeInterface endpoint before a retried echo is
+            # forwarded — and the initiator's retries would find no
+            # peer. The overall deadline is the backstop.
             while time.time() < deadline and not stop.is_set():
+                if result["echo"] and time.time() - last_packet_at["t"] > 75:
+                    break
                 time.sleep(0.5)
             save_result()
             if not result["echo"]:
@@ -293,7 +335,15 @@ def main():
             RNS.Packet(link, payload).send()
             print(f"reticulum_node {args.node_id}: handshake packet sent (attempt {attempts})",
                   flush=True)
-            if echo_done.wait(timeout=90):
+            # Wait for the echo, but wake at once if the link closes:
+            # no echo can arrive on a closed link, and waiting the
+            # full 90 s lets the responder's quiet clock expire.
+            echo_deadline = time.time() + 90
+            while time.time() < echo_deadline and not echo_done.is_set():
+                if link_closed.is_set():
+                    break
+                time.sleep(0.2)
+            if echo_done.is_set():
                 break
             print(f"reticulum_node {args.node_id}: no echo on attempt {attempts}, retrying",
                   flush=True)

@@ -1,11 +1,13 @@
-# NGP-FI sim topology: gateway HA pair (Phase 3 promotion measurement)
+# NGP-FI sim topology: gateway HA pair (Phase 3 promotion measurement; Phase 5 hard gate)
 # Two gateways + VRRP/keepalived standby promotion. The promotion path is
 # simulated by sim/ha-simulator/keepalived_sim.py, which reads the
 # x-ngpfi-ha section below and models the VRRP state machine (RFC 3768:
 # advert interval, master-down interval = 3 x advert + skew). The
-# measured promotion time is REPORTED in Phase 3; the 10 s promotion
-# target is formally a G5 gate and is re-verified in Phase 5 — it is not
-# claimed here (ADR-016). The keepalived.conf template lives at
+# measured promotion time is a HARD G5 gate in Phase 5
+# (tests/chaos/ha-promotion.py, promotion <= 10 s on the RENDERED
+# keepalived.conf from config/examples/gateway-ha-two.yaml — the test
+# cross-checks the rendered values against this topology). The
+# keepalived.conf template lives at
 # layers/l2-router/gateway-ha/keepalived.conf.tmpl.
 services:
   gn-01:

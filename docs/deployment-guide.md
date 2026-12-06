@@ -1,10 +1,11 @@
 # Deployment Guide — NGP-FI
 
-> **Status: Phase 3.** Gateway + edge provisioning, the failover
-> daemon, the NYC Wi-Fi optimizer, and the mesh/overlay installers
-> are built and tested (see below). The DTN/deadmesh daemons
-> (Phase 4) and controller plane (Phase 5) are not built yet; nothing
-> here claims they work.
+> **Status: Phase 5.** Gateway + edge provisioning, the failover
+> daemon, the NYC Wi-Fi optimizer, the mesh/overlay installers, the
+> DTN/deadmesh daemons (Phase 4), and the controller plane (Phase 5)
+> are built and tested (see below). The deferred API rows
+> (services, logs, doctor — 404 until Phase 6) and token auth
+> (Phase 6) are not built; nothing here claims they work.
 
 ## Prerequisites
 
@@ -44,7 +45,7 @@ make test
 | Gateway | `installers/install-gateway.sh` | Phase 1 — built |
 | Edge (rooted phone) | `installers/install-edge.sh` | Phase 1 — built |
 | Mesh Backbone (RPi) | `installers/install-mbn.sh` | Phase 3 — built |
-| Controller | `installers/install-controller.sh` | Phase 5 |
+| Controller | `installers/install-controller.sh` | Phase 5 — built |
 
 All installers are idempotent and support `--dry-run` and `--root <dir>`
 (sandbox: every target path is prefixed with the root, so a real run
@@ -94,6 +95,77 @@ sudo ./installers/install-edge.sh --config my-network.yaml
     `tailscale-up.sh`, or `zerotier-join.sh`, per
     `security.wireguard_overlay`) and prints the operator steps.
     Nothing is activated — see "L5 overlay" below.
+11. DTN hook (Phase 4): installs `dtn-hook.sh` to
+    `/usr/local/lib/ngpfi/dtn-hook.sh` (0755, copy-if-changed).
+12. HA notify (Phase 5): installs `ngpfi-ha-notify` to
+    `/usr/local/bin/ngpfi-ha-notify` (0755, copy-if-changed) — the
+    script keepalived calls on MASTER/BACKUP/FAULT transitions; it
+    writes `ha-state.json` in the state dir.
+13. keepalived (Phase 5): only when `keepalived.conf` was installed
+    by `ngpfi apply` — i.e. a 2-gateway deployment. On a live
+    non-`--root` run as root it installs the package
+    (`apt-get install keepalived` / `opkg install keepalived`);
+    otherwise it logs the manual install command and never fails.
+    It validates the rendered conf with `keepalived -t -f` when the
+    binary exists, else structurally (vrrp_instance /
+    virtual_router_id / virtual_ipaddress present, no auth
+    directives). The unit is installed, never enabled (ADR-010) —
+    enable by hand on both gateways once provisioned:
+    `systemctl enable --now ngpfi-keepalived.service`. Manual
+    fallback (no package manager, or `--root` run): install
+    keepalived by hand, copy `/etc/keepalived/keepalived.conf`
+    from the rendered output, run `keepalived -t -f
+    /etc/keepalived/keepalived.conf`, then enable the unit.
+
+### Controller install (what it does)
+
+```sh
+sudo ./installers/install-controller.sh --config my-network.yaml
+```
+
+1. Preflight directories (`/var/lib/ngpfi`,
+   `$NGPFI_STATE_DIR/inventory`, `$NGPFI_STATE_DIR/dashboards`,
+   `/etc/ngpfi`, `/etc/prometheus/rules.d`, Grafana provisioning
+   dirs, `/etc/systemd/system`).
+2. Render + install: `ngpfi render --config <file>` (the binary
+   from `NGPFI_BIN` or `./bin/ngpfi`), copy the config to
+   `/etc/ngpfi/ngpfi.yaml`, install `inventory.json` +
+   `playbook.yml` to `$NGPFI_STATE_DIR/inventory/`, the two
+   dashboards to `$NGPFI_STATE_DIR/dashboards/`, and
+   `alert-rules.yml` to `/etc/prometheus/rules.d/ngpfi.yml`.
+3. Grafana provisioning: datasource `ngpfi-prom` (Prometheus at
+   http://localhost:9090) + dashboard provider pointing at the
+   live `$NGPFI_STATE_DIR/dashboards` directory.
+4. `promtool check rules /etc/prometheus/rules.d/ngpfi.yml` when
+   promtool is available (fatal on failure; a warning when it is
+   absent).
+5. `ngpfi-controller.service` (`ngpfi daemon --controller --config
+   /etc/ngpfi/ngpfi.yaml`) — installed, never enabled (ADR-010).
+
+Install order for the controller (Phase 5): render →
+`install-controller.sh` → install the Grafana + Prometheus
+packages by hand (Phase 5 ships config only — the operator
+installs the packages, O-3) → place provisioning + rules (the
+installer does this) → `systemctl enable --now
+ngpfi-controller.service` + Prometheus + Grafana.
+
+Multi-node scrape: the gateway daemon must bind its metrics
+endpoint on its mgmt IP so the controller's Prometheus can reach
+it — run the gateway daemon with `--metrics-addr
+<mgmt-ip>:9100` (e.g. `10.20.99.1:9100` for gn-01). The
+rendered controller nftables ruleset allows 9100/tcp + 22/tcp
+from the MGMT subnet only (default-deny otherwise). If the
+controller and the gateway are the same host (collapsed mode),
+loopback `127.0.0.1:9100` is enough. If you need the UI/API on a
+non-loopback bind without a controller, the fallback is
+loopback-only + SSH port-forward (token auth is Phase 6).
+
+Enable order for a 5-node deployment: provision gateways first,
+then MBNs, then the edge node, and the controller **last** —
+after the gateways report healthy (`ngpfi uplink status` shows
+P1 active on gn-01). The controller's health aggregation reports
+remote nodes as `unreachable` until mesh evidence exists, so
+enabling it first would only produce a degraded health view.
 
 ### MBN install (what it does)
 

@@ -13,7 +13,7 @@ table inet ngpfi {
     iifname "{{LAN}}" udp dport 53 accept
     iifname "{{LAN}}" tcp dport 53 accept
     iifname "{{MGMT}}" tcp dport 22 accept # mgmt SSH only
-    log prefix "ngpfi-drop: " drop
+{{VRRP_RULE}}    log prefix "ngpfi-drop: " drop
   }
   chain forward {
     type filter hook forward priority 0; policy drop;

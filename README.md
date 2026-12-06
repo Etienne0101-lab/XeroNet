@@ -10,7 +10,7 @@ deadmesh-over-LoRa and DTN async resilience — into one deployable system.
 Nothing here reimplements Reticulum, BATMAN-adv, Meshtastic, or DTN; NGP-FI
 integrates the real implementations behind a declarative config.
 
-> **Status: Phase 3 — mesh + overlay.** The CLI, config schema +
+> **Status: Phase 5 — controller + observability.** The CLI, config schema +
 > validator, deterministic renderer, `doctor` preflight, failover
 > state machine, gateway/edge installers, L2 generators, L3 service
 > plane, split DNS, and `ngpfi apply` to real destinations exist and
@@ -23,9 +23,14 @@ integrates the real implementations behind a declarative config.
 > configs, real MBN installer, real Reticulum handshake across the
 > LoRa emulator, `ngpfi mesh peers`), the L5 overlay (Reticulum,
 > raw WireGuard, Tailscale, ZeroTier — config generators + installers,
-> DTN hooks only), and gateway-HA promotion measurement. The DTN
-> service and the controller plane land in Phases 4–5 behind their
-> acceptance gates. See `CHANGELOG.md` and `DECISIONS.md`.
+> DTN hooks only), and gateway-HA promotion measurement — and, as of
+> 0.5.0-phase4, the DTN queue service + deadmesh SOCKS5 bridge
+> (P4-only, reboot-surviving) — and, as of 0.6.0-phase5, the
+> controller plane (inventory, health aggregation, alerting), the
+> REST API + embedded web UI, `ngpfi_*` Prometheus metrics, two real
+> Grafana dashboards, alert rules (in-daemon + Prometheus), and
+> gateway HA as a rendered `keepalived.conf` with promotion inside
+> 10 s. See `CHANGELOG.md` and `DECISIONS.md`.
 
 ## 60-second quickstart
 

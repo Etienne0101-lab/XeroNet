@@ -1,0 +1,31 @@
+# keepalived VRRP config — gateway {{NODE_ID}} ({{STATE}})
+# NGP-FI generated artifact — DO NOT EDIT BY HAND
+# Regenerate with: sim/ha-simulator (Phase 3) / ngpfi render (Phase 5).
+# This is a REAL keepalived.conf: it runs unchanged under keepalived on
+# the gateway. No authentication block: the mesh is a trusted L2 segment
+# and VRRP auth is plaintext-equivalent (RFC 3768 notes it provides no
+# real security); access control lives in the nftables ruleset (ADR-016
+# notes this explicitly — do not add `auth_pass` and believe it secures
+# the election).
+# Virtual IP {{VIRTUAL_IP}} floats between the gateways; the MASTER
+# holds it and the BACKUP promotes on master-down (3 x advert_int +
+# skew). The 10 s promotion target is a G5 gate, re-verified in Phase 5.
+
+vrrp_instance VI_{{VIRTUAL_ROUTER_ID}} {
+    state {{STATE}}
+    interface {{INTERFACE}}
+    virtual_router_id {{VIRTUAL_ROUTER_ID}}
+    priority {{PRIORITY}}
+    advert_int {{ADVERT_INT}}
+    preempt
+
+    virtual_ipaddress {
+        {{VIRTUAL_IP}}/16
+    }
+
+    # Notify the NGP-FI daemon on transitions (Phase 5 wires these to
+    # the uplink state machine; Phase 3 logs them only).
+    notify_master "/usr/local/bin/ngpfi-ha-notify master {{NODE_ID}}"
+    notify_backup "/usr/local/bin/ngpfi-ha-notify backup {{NODE_ID}}"
+    notify_fault "/usr/local/bin/ngpfi-ha-notify fault {{NODE_ID}}"
+}

@@ -22,6 +22,7 @@ import (
 
 	"ngpfi/cli/internal/apply"
 	"ngpfi/cli/internal/config"
+	"ngpfi/cli/internal/controller"
 	"ngpfi/cli/internal/daemon"
 	"ngpfi/cli/internal/deadmesh"
 	"ngpfi/cli/internal/doctor"
@@ -77,6 +78,9 @@ type options struct {
 	MetricsAddrSet bool   // --metrics-addr was given explicitly
 	DeadmeshListen string // --deadmesh-listen (daemon bridge)
 	FlushInterval  int    // --flush-interval seconds; 0 = 60s default
+	// Controller options (Phase 5).
+	Controller bool   // --controller (daemon controller loop + inventory/HA API)
+	NodeID     string // --node-id (this host's node id; NGPFI_NODE_ID)
 }
 
 // Execute runs the CLI; args excludes the program name.
@@ -109,6 +113,8 @@ func Execute(args []string) int {
 		return cmdRole(opts, rest)
 	case "health":
 		return cmdHealth(opts)
+	case "controller":
+		return cmdController(opts, rest)
 	case "uplink":
 		return cmdUplink(opts, rest)
 	case "optimizer":
@@ -261,6 +267,14 @@ func parseArgs(args []string) (options, []string, error) {
 				return opts, nil, fmt.Errorf("--flush-interval requires a positive number of seconds")
 			}
 			opts.FlushInterval = n
+		case a == "--controller":
+			opts.Controller = true
+		case a == "--node-id" || strings.HasPrefix(a, "--node-id="):
+			v, err := takeValue("--node-id")
+			if err != nil {
+				return opts, nil, err
+			}
+			opts.NodeID = v
 		case a == "--config" || strings.HasPrefix(a, "--config="):
 			v, err := takeValue("--config")
 			if err != nil {
@@ -322,6 +336,9 @@ Commands:
                             [--target openwrt|opnsense]
   role set <node-id> <role> change a node's role in the config
   health                    aggregate node + uplink health
+  controller inventory      deployment inventory (nodes, mgmt IPs, HA pair)
+  controller health         same as health
+  controller alerts         firing alerts from alerts.json
   uplink status             per-tier state, active path, latency
   uplink failover <tier>    force path (expires after 1h unless --sticky)
   uplink status --daemon    run the health-probe daemon (same as daemon)
@@ -329,6 +346,9 @@ Commands:
                             [--prober sim|real] [--routing sim|ip]
                             [--probe-interval N] [--fault-injector URL]
                             [--max-cycles N] (test/chaos only)
+                            [--controller] [--node-id <id>]
+                            [--metrics-addr <addr>] [--deadmesh-listen <addr>]
+                            [--flush-interval N]
   optimizer status          NYC Wi-Fi optimizer: candidates, scores, selection
   optimizer portal-clear <network-id>
                             record that the operator cleared a captive portal
@@ -447,6 +467,17 @@ func cmdValidate(opts options, rest []string) int {
 	// sees them before deploying (e.g. portal auto-auth without a
 	// credentials secret file, ADR-012).
 	warns := config.Warnings(cfg)
+	// Role-assignment warnings (Phase 5, ADR-029): no gateway, no
+	// mesh_backbone in a multi-node deployment. Hard role errors are
+	// already enforced by the schema + semantic checks, so
+	// ValidateRoles returns no errors here for a loaded config — but
+	// the call is the enforcement point, kept for completeness.
+	roleWarns, roleErrs := controller.ValidateRoles(cfg)
+	warns = append(warns, roleWarns...)
+	if len(roleErrs) > 0 {
+		return emit(opts, ExitValidation, "invalid", map[string]interface{}{"errors": roleErrs},
+			"INVALID: "+rest[0]+"\n  - "+strings.Join(roleErrs, "\n  - "))
+	}
 	data := map[string]interface{}{"nodes": len(cfg.Nodes), "path": rest[0]}
 	msg := fmt.Sprintf("OK: %s is valid (%d node(s))", rest[0], len(cfg.Nodes))
 	if len(warns) > 0 {
@@ -670,25 +701,89 @@ func cmdRole(opts options, rest []string) int {
 		fmt.Sprintf("node %s: role %s -> %s%s (saved to %s)", nodeID, old, role, rename, path))
 }
 
+// cmdHealth aggregates node + uplink health from the daemon's state
+// files (Phase 5, ADR-029): the local node from probe-state.json,
+// remote nodes from the mesh peer table, never invented. Exit 0 when
+// the deployment is ok, 4 when degraded, 3 when unprovisioned (no
+// config and no state files at all — O-8).
 func cmdHealth(opts options) int {
 	path := defaultConfigPath(opts)
-	if path == "" {
-		return emit(opts, ExitDegraded, "degraded", map[string]interface{}{"provisioned": false},
-			"degraded: no config found — node is unprovisioned (run `ngpfi init`)")
-	}
-	cfg, _, err := config.Load(path)
-	if err != nil {
-		if ve, ok := err.(*config.ValidationError); ok {
-			return emit(opts, ExitValidation, "invalid", map[string]interface{}{"errors": ve.Errors}, ve.Error())
+	var cfg *config.Config
+	if path != "" {
+		c, _, err := config.Load(path)
+		if err != nil {
+			if ve, ok := err.(*config.ValidationError); ok {
+				return emit(opts, ExitValidation, "invalid", map[string]interface{}{"errors": ve.Errors}, ve.Error())
+			}
+			return failJSON(opts, ExitGeneric, err.Error())
 		}
-		return failJSON(opts, ExitGeneric, err.Error())
+		cfg = c
 	}
-	nodes := make([]map[string]interface{}, 0, len(cfg.Nodes))
-	for _, n := range cfg.Nodes {
-		nodes = append(nodes, map[string]interface{}{"id": n.ID, "role": n.Role, "state": "unknown", "detail": "no agent protocol in Phase 0; node health aggregation lands with the controller plane (Phase 5)"})
+	localID := opts.NodeID
+	if localID == "" {
+		localID = os.Getenv("NGPFI_NODE_ID")
 	}
-	return emit(opts, ExitDegraded, "degraded", map[string]interface{}{"provisioned": true, "nodes": nodes},
-		fmt.Sprintf("degraded: %d node(s) in config, health unknown (controller plane lands in Phase 5)", len(nodes)))
+	probeInterval := time.Duration(opts.ProbeInterval) * time.Second
+	if probeInterval <= 0 {
+		probeInterval = 30 * time.Second
+	}
+	rep := controller.Aggregate(stateDir(opts), cfg, localID, probeInterval)
+	if !rep.Provisioned {
+		// Unprovisioned only when there is no config AND no state
+		// files at all; a config with no daemon state is degraded,
+		// not unprovisioned (O-8).
+		if _, err := os.Stat(filepath.Join(stateDir(opts), "probe-state.json")); os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(stateDir(opts), "mesh-peers.json")); os.IsNotExist(err) {
+				return emit(opts, ExitPrecond, "unprovisioned", map[string]interface{}{"provisioned": false, "nodes": []interface{}{}},
+					"unprovisioned: no config and no daemon state — run `ngpfi init`")
+			}
+		}
+	}
+	nodes := make([]map[string]interface{}, 0, len(rep.Nodes))
+	for _, n := range rep.Nodes {
+		nodes = append(nodes, map[string]interface{}{"id": n.ID, "role": n.Role, "state": n.State, "detail": n.Detail, "last_seen": n.LastSeen})
+	}
+	data := map[string]interface{}{"provisioned": rep.Provisioned, "overall": rep.Overall, "nodes": nodes}
+	if rep.Overall == "ok" {
+		return emit(opts, ExitOK, "ok", data, fmt.Sprintf("ok: %d node(s), uplink healthy", len(nodes)))
+	}
+	return emit(opts, ExitDegraded, "degraded", data, fmt.Sprintf("degraded: %d node(s), overall %s", len(nodes), rep.Overall))
+}
+
+// cmdController implements `ngpfi controller inventory|health|alerts`
+// (Phase 5, ADR-023): the controller plane's read surface without
+// needing the daemon.
+func cmdController(opts options, rest []string) int {
+	if len(rest) < 1 {
+		return failJSON(opts, ExitGeneric, "usage: ngpfi controller inventory | ngpfi controller health | ngpfi controller alerts")
+	}
+	switch rest[0] {
+	case "inventory":
+		path := defaultConfigPath(opts)
+		if path == "" {
+			return failJSON(opts, ExitPrecond, "controller inventory requires a config (use --config <file>)")
+		}
+		cfg, _, err := config.Load(path)
+		if err != nil {
+			return failJSON(opts, ExitGeneric, err.Error())
+		}
+		inv := controller.BuildInventory(cfg)
+		return emit(opts, ExitOK, "ok", inv, fmt.Sprintf("inventory: %d node(s) from %s", len(inv.Nodes), path))
+	case "health":
+		return cmdHealth(opts)
+	case "alerts":
+		firing, err := controller.ReadAlerts(stateDir(opts))
+		if err != nil {
+			return failJSON(opts, ExitGeneric, err.Error())
+		}
+		if firing == nil {
+			firing = []controller.FiringAlert{}
+		}
+		return emit(opts, ExitOK, "ok", map[string]interface{}{"firing": firing},
+			fmt.Sprintf("alerts: %d firing", len(firing)))
+	default:
+		return failJSON(opts, ExitGeneric, fmt.Sprintf("unknown controller subcommand %q", rest[0]))
+	}
 }
 
 func cmdUplink(opts options, rest []string) int {
@@ -1058,6 +1153,10 @@ func cmdDaemon(opts options) int {
 			flushInterval = time.Duration(n) * time.Second
 		}
 	}
+	nodeID := opts.NodeID
+	if nodeID == "" {
+		nodeID = os.Getenv("NGPFI_NODE_ID")
+	}
 	err := daemon.Run(ctx, daemon.Config{
 		StateDir:      stateDir(opts),
 		ConfigPath:    cfgPath,
@@ -1070,6 +1169,8 @@ func cmdDaemon(opts options) int {
 		MetricsAddr:   metricsAddr,
 		DeadmeshListen: deadmeshListen,
 		DTNFlushInterval: flushInterval,
+		Controller:    opts.Controller,
+		NodeID:        nodeID,
 	})
 	if err != nil {
 		return failJSON(opts, ExitGeneric, err.Error())
@@ -1658,12 +1759,23 @@ func filterLogLines(lines []string, layer string) []string {
 
 func cmdDoctor(opts options) int {
 	identity := "/var/lib/ngpfi/reticulum"
+	configNodes := 0
+	hasConfig := false
 	if path := defaultConfigPath(opts); path != "" {
-		if cfg, _, err := config.Load(path); err == nil && cfg.Security.Reticulum.IdentityPath != "" {
-			identity = cfg.Security.Reticulum.IdentityPath
+		if cfg, _, err := config.Load(path); err == nil {
+			hasConfig = true
+			configNodes = len(cfg.Nodes)
+			if cfg.Security.Reticulum.IdentityPath != "" {
+				identity = cfg.Security.Reticulum.IdentityPath
+			}
 		}
 	}
 	rep := doctor.Run(identity)
+	// Phase 5 controller checks (brief §1 task 8): appended after
+	// the host checks, with the same exit-code mapping.
+	for _, c := range doctor.RunControllerChecks(stateDir(opts), configNodes, hasConfig) {
+		rep.AddCheck(c)
+	}
 	if opts.JSON {
 		b, _ := json.MarshalIndent(rep, "", "  ")
 		fmt.Println(string(b))

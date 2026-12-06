@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NGP-FI — Node UI</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>NGP-FI</h1>
+  <div id="header-info">loading…</div>
+</header>
+<main>
+  <section id="health">
+    <h2>Health</h2>
+    <div class="body">loading…</div>
+    <div class="updated"></div>
+  </section>
+  <section id="uplink">
+    <h2>Uplink</h2>
+    <div class="body">loading…</div>
+    <div class="updated"></div>
+  </section>
+  <section id="optimizer">
+    <h2>Optimizer (NYC Wi-Fi)</h2>
+    <div class="body">loading…</div>
+    <div class="updated"></div>
+  </section>
+  <section id="dtn">
+    <h2>DTN queue</h2>
+    <div class="body">loading…</div>
+    <div class="updated"></div>
+  </section>
+  <section id="deadmesh">
+    <h2>Deadmesh</h2>
+    <div class="body">loading…</div>
+    <div class="updated"></div>
+  </section>
+  <section id="alerts">
+    <h2>Alerts</h2>
+    <div class="body">loading…</div>
+    <div class="updated"></div>
+  </section>
+  <section id="actions">
+    <h2>Actions</h2>
+    <button id="failover-p2" type="button">Fail over to P2 (TVWS)</button>
+    <button id="failover-p1" type="button">Fail back to P1</button>
+    <button id="dtn-flush" type="button">Flush DTN queue now</button>
+    <div id="action-result" class="body"></div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

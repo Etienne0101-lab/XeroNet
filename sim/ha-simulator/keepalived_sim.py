@@ -13,16 +13,20 @@ exercised and MEASURED in Phase 3:
 What is real here, and what is modelled:
   - REAL: the VRRP election rules (advert interval, master-down
     interval, priority, preempt), the rendered keepalived.conf the
-    sim's nodes are configured from (layers/l2-router/gateway-ha/),
-    and the measured promotion time (wall clock, kill -> MASTER).
+    sim's nodes are configured from (rendered by `ngpfi render`
+    from config/examples/gateway-ha-two.yaml — the test
+    cross-checks the rendered values against this topology), and
+    the measured promotion time (wall clock, kill -> MASTER).
   - MODELLED: keepalived itself (not installed in this sandbox) and
     the network (adverts are in-process events, not multicast).
     Swapping in real keepalived is a config change only: the same
     keepalived.conf runs under keepalived on the gateways.
-  - NOT claimed: the 10 s promotion target is formally a G5 gate.
-    Phase 3 measures and reports the time honestly; Phase 5
-    re-verifies it against real keepalived. A measurement above
-    10 s is reported, not hidden, and does not fail this sim.
+  - NOT claimed: real multicast election, real VIP takeover on an
+    interface, real notify_* execution under keepalived, or
+    keepalived's behaviour under packet loss. The 10 s promotion
+    target is a hard G5 gate, enforced by
+    tests/chaos/ha-promotion.py on the rendered conf; a measurement
+    above 10 s FAILS that test.
 
 HTTP API (all JSON):
   GET  /status                 nodes (state, priority, virtual-ip held) + events

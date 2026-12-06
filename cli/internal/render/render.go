@@ -16,6 +16,7 @@ package render
 
 import (
 	_ "embed"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"strings"
 
 	"ngpfi/cli/internal/config"
+	"ngpfi/cli/internal/controller"
 	"ngpfi/cli/internal/overlay"
 )
 
@@ -66,6 +68,15 @@ var tmplPodroid string
 
 //go:embed templates/termux/proot-profile.sh.tmpl
 var tmplTermux string
+
+//go:embed templates/grafana/ngpfi-uplink.json
+var tmplGrafanaUplink string
+
+//go:embed templates/grafana/ngpfi-dtn-deadmesh.json
+var tmplGrafanaDTN string
+
+//go:embed templates/layers/l2-router/gateway-ha/keepalived.conf.tmpl
+var tmplKeepalived string
 
 // RenderTarget is the gateway target OS: "openwrt" (default, ADR-003) or
 // "opnsense". Only gateway artifacts differ by target.
@@ -313,6 +324,14 @@ func gatewayArtifacts(cfg *config.Config, n *config.Node, target RenderTarget) m
 	planeIP := servicePlaneIP(cfg)
 
 	// --- nftables (default-deny, §7.3) ---
+	// VRRP (protocol 112, multicast 224.0.0.18) is allowed on the mesh
+	// interface only when the deployment has two gateways (ADR-025) —
+	// a single gateway has no election to run, and the rule would be
+	// dead config.
+	vrrpRule := ""
+	if gatewayCount(cfg) >= 2 {
+		vrrpRule = "    iifname \"" + mesh + "\" ip protocol 112 accept # VRRP (keepalived, HA pair)\n"
+	}
 	wlanForward, wlanMasq := "", ""
 	if wlan != "" {
 		wlanForward = "    iifname \"" + mesh + "\" oifname \"" + wlan + "\" accept\n" +
@@ -322,6 +341,7 @@ func gatewayArtifacts(cfg *config.Config, n *config.Node, target RenderTarget) m
 	nft := h + substitute(tmplNFTGateway, map[string]string{
 		"WAN": wan, "LAN": lan, "MESH": mesh, "MGMT": mgmt,
 		"WLAN_FORWARD": wlanForward, "WLAN_MASQ": wlanMasq,
+		"VRRP_RULE": vrrpRule,
 	})
 
 	// --- split DNS drop-in (same template as the edge node) ---
@@ -355,7 +375,25 @@ func gatewayArtifacts(cfg *config.Config, n *config.Node, target RenderTarget) m
 	probe := h + "# Uplink health-probe daemon (Phase 2, ADR-013): probes every\n# tier every 30 s (ICMP x2 + HTTP 204 + DNS), drives the failover\n# state machine, the optimizer, and policy routing. Installed by\n# `ngpfi apply`; the installer does NOT enable it (ADR-010) — enable\n# with: systemctl enable --now ngpfi-health-probe.service\n[Unit]\nDescription=NGP-FI uplink health prober\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/ngpfi daemon\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
 	dtn := h + "# DTN queue service (Phase 4): runs `ngpfi dtn serve`, the\n# standalone flush scheduler. Installed but must not be enabled yet —\n# enable by hand once the gateway is provisioned (ADR-010).\n[Unit]\nDescription=NGP-FI DTN bundle queue (Bundle Protocol v7)\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/ngpfi dtn serve\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
 	deadmesh := h + "# deadmesh SOCKS5 bridge — installed but INACTIVE until P4 (§6.7).\n# Activation is driven by the failover daemon; never the default path\n# while P1–P3 are healthy.\n# NOTE (Phase 4): the bridge is real now, but this unit must not be enabled yet —\n# the failover daemon manages activation on dtn-enabled (ADR-021).\n[Unit]\nDescription=NGP-FI deadmesh SOCKS5 bridge (standby)\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/ngpfi uplink failover p4 --activate-deadmesh\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
-	prom := h + "# Prometheus scrape config (gateway node).\nscrape_configs:\n  - job_name: ngpfi-gateway\n    static_configs:\n      - targets: ['localhost:9100']\n    metrics_path: /metrics\n"
+	// Prometheus scrape config (gateway node, ADR-028): the controller
+	// scrapes every gateway over the MGMT VLAN at <mgmt-ip>:9100, so
+	// the targets are the mgmt IPs of all gateways in the deployment
+	// (controller.MgmtIP: 1 + config index into the mgmt subnet) —
+	// not localhost. A single-gateway deployment still lists its own
+	// mgmt IP, so the same file works for both shapes.
+	gwTargets := []string{}
+	for _, gn := range cfg.Nodes {
+		if gn.Role == "gateway" {
+			if ip := controller.MgmtIP(cfg, gn); ip != "" {
+				gwTargets = append(gwTargets, "'"+ip+":9100'")
+			}
+		}
+	}
+	prom := h + "# Prometheus scrape config (gateway node, ADR-028).\\n" +
+		"# The controller (Prometheus, job ngpfi-gateway) scrapes these\\n" +
+		"# targets over the MGMT VLAN; localhost is NOT scraped, so a\\n" +
+		"# gateway that loses its MGMT link is visible as down.\\n" +
+		"scrape_configs:\\n  - job_name: ngpfi-gateway\\n    static_configs:\\n      - targets: [" + strings.Join(gwTargets, ", ") + "]\\n    metrics_path: /metrics\\n"
 	uciDefaults := "#!/bin/sh\n" + h + "# UCI defaults script (OpenWrt first-boot convention): imports the\n# NGP-FI network bundle once, then deletes itself.\n# Installed by `ngpfi apply` to /etc/uci-defaults/50-ngpfi.\nuci import network < /etc/ngpfi/uci/network\nuci commit network\n"
 	imageNotes := h + "# OpenWrt x86 gateway image (Phase 1).\n# Build with the OpenWrt Image Builder — see\n# layers/l2-router/openwrt-x86/README.md for the full recipe. Summary:\n#   1. Download the x86_64 Image Builder for the target OpenWrt release.\n#   2. Verify its checksum against the release checksums file.\n#   3. make image PROFILE=generic PACKAGES=\"nftables dnsmasq ip-full curl ca-bundle kmod-mac80211 wpa-supplicant\"\n#   4. Flash the resulting combined-ext4 image (dd) and boot it.\n#   5. Run installers/install-gateway.sh --config <config> on first boot.\n# The UCI bundle this render emits (openwrt-uci/network) is applied by\n# /etc/uci-defaults/50-ngpfi at first boot; no image rebuild is needed to\n# change the network config afterwards — re-render and re-apply.\n"
 
@@ -434,7 +472,44 @@ func gatewayArtifacts(cfg *config.Config, n *config.Node, target RenderTarget) m
 			out["uci-defaults/50-ngpfi"] = uciDefaults
 		}
 	}
+	// --- keepalived / VRRP (Phase 5, ADR-025) — HA pairs only: the
+	// deployment has ≥2 gateways. The config is the real one: it runs
+	// unchanged under keepalived on the gateway (same file the
+	// ha-promotion sim validates with keepalived -t). No auth_pass
+	// (ADR-016): VRRP auth is plaintext-equivalent, access control
+	// lives in the nftables VRRP rule above. The unit is installed,
+	// never enabled (ADR-010).
+	if gatewayCount(cfg) >= 2 {
+		inv := controller.BuildInventory(cfg)
+		var ha *controller.HAPeer
+		for _, in := range inv.Nodes {
+			if in.ID == n.ID {
+				ha = in.HAPeer
+			}
+		}
+		if ha != nil {
+			out["keepalived.conf"] = substitute(tmplKeepalived, map[string]string{
+				"NODE_ID": n.ID, "STATE": ha.State,
+				"PRIORITY": strconv.Itoa(ha.Priority),
+				"VIRTUAL_IP": "10.20.0.1", "VIRTUAL_ROUTER_ID": "51",
+				"ADVERT_INT": "1", "INTERFACE": mesh,
+			})
+			out["keepalived.service"] = h + "# keepalived VRRP (Phase 5, ADR-025): holds the floating\\n# virtual IP 10.20.0.1 for the gateway HA pair. Installed but\\n# must not be enabled yet — enable by hand on a two-gateway\\n# deployment once keepalived is installed (ADR-010).\\n[Unit]\\nDescription=NGP-FI VRRP gateway HA (keepalived)\\nAfter=network-online.target\\n\\n[Service]\\nType=simple\\nExecStart=/usr/sbin/keepalived -f /etc/keepalived/keepalived.conf -D\\nRestart=always\\nRestartSec=5\\n\\n[Install]\\nWantedBy=multi-user.target\\n"
+		}
+	}
+
 	return out
+}
+
+// gatewayCount counts the gateway nodes in a config.
+func gatewayCount(cfg *config.Config) int {
+	n := 0
+	for _, node := range cfg.Nodes {
+		if node.Role == "gateway" {
+			n++
+		}
+	}
+	return n
 }
 
 func edgeArtifacts(cfg *config.Config, n *config.Node) map[string]string {
@@ -758,23 +833,137 @@ func nodeIndex(id string) int {
 
 func controllerArtifacts(cfg *config.Config, n *config.Node) map[string]string {
 	h := header(n.ID, "controller")
-	var inv strings.Builder
-	inv.WriteString("{\n  \"nodes\": [\n")
-	for i, node := range cfg.Nodes {
-		comma := ","
-		if i == len(cfg.Nodes)-1 {
-			comma = ""
-		}
-		fmt.Fprintf(&inv, "    {\"id\": %q, \"role\": %q, \"hardware\": %q}%s\n", node.ID, node.Role, node.Hardware, comma)
+
+	// --- inventory.json (Phase 5, ADR-028): the real inventory from
+	// the config — node ids, roles, hardware, per-node mgmt IPs and
+	// the HA pair block when the deployment has two gateways. The
+	// generated_from field names the config file it came from
+	// (config.SourcePath, set by config.Load); GeneratedAt is the
+	// render time — deterministic per render, and the render test
+	// pins it as "a timestamp", not a fixed value.
+	inv := controller.BuildInventory(cfg)
+	invJSON, _ := json.MarshalIndent(inv, "", "  ")
+	inventory := string(invJSON) + "\n"
+
+	// --- playbook.yml: the real config filename (basename of the
+	// loaded config path), not a placeholder. The playbook renders
+	// and applies that config on every node in inventory order.
+	cfgFile := cfg.SourcePath
+	if base := filepath.Base(cfgFile); base != "" && base != "." {
+		cfgFile = base
 	}
-	inv.WriteString("  ]\n}\n")
-	playbook := h + "# Controller playbook (Ansible-style, Phase 5).\n# Applies the rendered artifacts to each node in inventory order.\n- hosts: all\n  tasks:\n    - name: render node artifacts\n      command: ngpfi render {{ config }}\n    - name: apply node artifacts\n      command: ngpfi apply {{ config }}\n"
-	dashboard := h + "{\n  \"title\": \"NGP-FI uplink state\",\n  \"panels\": [\n    {\"title\": \"Active uplink tier\", \"type\": \"stat\"},\n    {\"title\": \"Per-tier probe health\", \"type\": \"timeseries\"},\n    {\"title\": \"DTN queue depth\", \"type\": \"timeseries\"}\n  ]\n}\n"
-	alerts := h + "# Alert rules (Phase 5): gateway loss, uplink tier down, DTN backlog.\n- alert: GatewayDown\n  expr: up{job=\"ngpfi-gateway\"} == 0\n  for: 1m\n- alert: UplinkTierDown\n  expr: ngpfi_uplink_healthy == 0\n  for: 90s\n- alert: DTNBacklogHigh\n  expr: ngpfi_dtn_queue_depth > 100\n  for: 5m\n"
+	playbook := h + "# Controller playbook (Ansible-style, Phase 5).\n# Applies the rendered artifacts to each node in inventory order.\n# Config: " + cfgFile + " (the file this render was generated from).\n- hosts: all\n  tasks:\n    - name: render node artifacts\n      command: ngpfi render " + cfgFile + "\n    - name: apply node artifacts\n      command: ngpfi apply " + cfgFile + "\n"
+
+	// --- Grafana dashboards (Phase 5, ADR-027/028): the real
+	// dashboard JSONs, emitted verbatim (no substitution — the
+	// $label legend syntax must survive the render) and WITHOUT the
+	// `#` header comment: a `#` line would make the file invalid
+	// JSON, and the dashboards must be importable as-is. Provenance
+	// lives in each file's "description" field instead. Queries use
+	// the frozen ngpfi_* metric names (uplink dashboard) and the
+	// frozen dtn_* names (DTN dashboard); datasource UID ngpfi-prom
+	// is provisioned by install-controller.sh.
+	uplinkDashboard := tmplGrafanaUplink + "\n"
+	dtnDashboard := tmplGrafanaDTN + "\n"
+
+	// --- Alert rules (Phase 5, ADR-026): the same 8 rules the
+	// in-daemon evaluator implements (same names, thresholds and
+	// durations — the two evaluators must never disagree).
+	// GatewayDown is Prometheus-only by nature: only Prometheus can
+	// see a gateway that stopped scraping.
+	alerts := h + `# Alert rules (Phase 5, ADR-026): the in-daemon evaluator
+# (cli/internal/controller/alerts.go) implements the same rules with
+# the same names, thresholds and durations. GatewayDown is
+# Prometheus-only: only Prometheus can see a gateway that stopped
+# scraping (the daemon cannot report its own absence).
+groups:
+- name: ngpfi
+  rules:
+  - alert: GatewayDown
+    expr: up{job="ngpfi-gateway"} == 0
+    for: 1m
+    labels:
+      severity: critical
+    annotations:
+      summary: "Gateway {{ $labels.instance }} is down (no scrape)"
+  - alert: UplinkTierDown
+    expr: ngpfi_uplink_healthy{tier="P1"} == 0
+    for: 90s
+    labels:
+      severity: warning
+    annotations:
+      summary: "Tier P1 (DePIN/NYC Wi-Fi) unhealthy"
+  - alert: AllUplinksDown
+    expr: sum(ngpfi_uplink_healthy) == 0
+    for: 90s
+    labels:
+      severity: critical
+    annotations:
+      summary: "No uplink tier healthy"
+  - alert: DTNBacklogHigh
+    expr: sum(dtn_queue_depth) > 100
+    for: 5m
+    labels:
+      severity: warning
+    annotations:
+      summary: "DTN queue depth above 100"
+  - alert: DTNOldestBundleStale
+    expr: dtn_oldest_bundle_age_seconds > 3600
+    for: 5m
+    labels:
+      severity: warning
+    annotations:
+      summary: "Oldest DTN bundle is over 1 hour old"
+  - alert: DeadmeshActiveWhileUplinkUp
+    expr: ngpfi_deadmesh_active == 1 and on(instance) (ngpfi_uplink_active{tier!="P4"} == 1)
+    for: 5m
+    labels:
+      severity: critical
+    annotations:
+      summary: "Deadmesh bridge active while an uplink tier is up"
+  - alert: HAPromotion
+    expr: changes(ngpfi_ha_master[5m]) > 0
+    for: 0s
+    labels:
+      severity: info
+    annotations:
+      summary: "VRRP master changed"
+  - alert: OptimizerNoCandidates
+    expr: ngpfi_optimizer_enabled == 1 and on(instance) (ngpfi_optimizer_candidates == 0)
+    for: 10m
+    labels:
+      severity: warning
+    annotations:
+      summary: "Optimizer enabled but no Wi-Fi candidates found"
+`
+
+	// --- controller firewall (Phase 5, ADR-028): default-deny input;
+	// Prometheus (9100/tcp) is reachable only from the MGMT subnet,
+	// SSH only from MGMT. The daemon binds loopback by default, so
+	// 9100/tcp on MGMT is the scrape path; loopback stays open for
+	// local checks.
+	nft := h + `# Default-deny firewall, controller node (§7.3, ADR-028).
+# 9100/tcp (metrics + API + UI) is reachable only from the MGMT
+# subnet — the controller scrapes gateways over MGMT, and the
+# operator reaches the UI over MGMT or an SSH forward.
+table inet ngpfi {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    iif "lo" accept
+    ct state established,related accept
+    ip saddr ` + cfg.Network.MgmtSubnet + ` tcp dport 9100 accept # metrics/API/UI (MGMT only)
+    ip saddr ` + cfg.Network.MgmtSubnet + ` tcp dport 22 accept # mgmt SSH only
+    log prefix "ngpfi-drop: " drop
+  }
+}
+`
+
 	return map[string]string{
-		"inventory.json":         inv.String(),
-		"playbook.yml":           playbook,
-		"grafana-dashboard.json": dashboard,
-		"alert-rules.yml":        alerts,
+		"inventory.json":                   inventory,
+		"playbook.yml":                     playbook,
+		"grafana/ngpfi-uplink.json":        uplinkDashboard,
+		"grafana/ngpfi-dtn-deadmesh.json":  dtnDashboard,
+		"alert-rules.yml":                  alerts,
+		"nftables.rules":                   nft,
 	}
 }

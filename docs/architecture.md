@@ -1,9 +1,13 @@
 # Architecture — NGP-FI
 
-> **Status: Phase 3.** The failover daemon, health probes, policy
-> routing drivers, the NYC Wi-Fi optimizer, and the mesh/overlay are
-> built (below). The DTN/deadmesh daemons (Phase 4) and controller
-> plane (Phase 5) are not built yet; nothing here claims they work.
+> **Status: Phase 5.** The failover daemon, health probes, policy
+> routing drivers, the NYC Wi-Fi optimizer, the mesh/overlay, the
+> DTN/deadmesh daemons (Phase 4), and the controller plane (Phase 5)
+> are built (below). Nothing here claims the deferred API rows
+> (§3 of the Phase 5 brief — services, logs, doctor) work; they
+> return 404 until Phase 6. Nothing here claims a real-keepalived
+> proof: promotion is proven by the sim measurement on the rendered
+> `keepalived.conf` plus `keepalived -t` validation (ADR-025).
 
 ## Layer model (binding, §3)
 
@@ -280,6 +284,178 @@ and one edge node per root.
   nftables). Phase 3 measures the promotion wall-clock and reports
   it honestly; the 10 s target is a G5 gate, re-verified in Phase 5.
 
+## Phase 4 — what was built
+
+### DTN queue service (ADR-019/020)
+
+`cli/internal/dtn`: append-only JSON-lines WAL (`dtn/wal.log`, fsync
+on every record) + opaque payload files (`dtn/payloads/<id>.bin`) +
+snapshot (`dtn-queue.json`, Phase 3 format extended with
+`priority`/`seq`) + flock + delivery audit log
+(`dtn-deliveries.jsonl`). Enqueue order is payload → WAL → snapshot;
+replay stops at the first torn WAL line and truncates it (kill -9
+recovery); no WAL → snapshot load; orphan payloads reaped on open;
+compaction past 512 WAL lines. Delivery is at-least-once (Send, then
+dequeue record). Priority classes are strict — interactive > bulk >
+background, FIFO within a class by sequence — and flush stops at the
+first transport error. BPv7 subset: bundle model, persistent queue,
+priority scheduling, flush ordering, delivery log, and metrics are
+implemented; CBOR wire encoding, custody transfer,
+fragmentation/reassembly, expiry, Reticulum/LoRa carriage, and
+automatic capture of failed IP traffic are deferred and never claimed.
+
+### Deadmesh SOCKS5 bridge (ADR-021)
+
+`cli/internal/deadmesh`: minimal RFC 1928, no-auth, CONNECT-only
+(other commands → 0x07; UDP ASSOCIATE → 0x07), ATYP 0x01/0x03/0x04,
+10 s dial timeout. Policy is enforced in code: the bridge starts only
+on P4 (`ErrNotP4` otherwise; `deadmesh serve` refuses outside P4,
+exit 3), drains in-flight sessions (5 s grace, then force-close) on
+recovery. State file `deadmesh-state.json` + `deadmesh.lock`.
+
+### Daemon integration (ADR-022)
+
+The daemon opens the DTN store at startup (logs recovered depth),
+serves `GET /metrics` on loopback (default `127.0.0.1:9100`,
+configurable, `""` disables; the actual address is in
+`metrics-addr`), starts the deadmesh bridge on `dtn-enabled` and
+stops it on `dtn-disabled`, runs the DTN hook (`NGPFI_DTN_HOOK` →
+`/usr/local/lib/ngpfi/dtn-hook.sh` → inline file-op fallback with a
+warning), and flushes on uplink-up, on a 60 s timer (only while
+active ≠ P4), or on a `dtn-flush-requested` marker. Metrics are
+derived at scrape time from the WAL and the delivery log — no extra
+persisted counters, so a crash cannot desync them.
+
+## Phase 5 — what was built
+
+### Controller plane (ADR-023, ADR-029)
+
+`cli/internal/controller` is a pure library hosted as an in-daemon
+loop behind `ngpfi daemon --controller` — no separate process or
+binary. Inventory is the config file's `nodes[]` enriched (never
+replaced) by mesh-peer liveness (`ngpfi controller inventory`);
+role validation allows ≤1 controller and 1–2 gateways, and the HA
+pair is the first two gateways in config order (O-5, ADR-025).
+Health aggregation (`ngpfi health`, `ngpfi controller health`)
+reads only what it can observe: local state files + mesh peers.
+A config node with no mesh evidence is `unreachable (no agent
+protocol — Phase 6)`, never invented as healthy; stale state (>3×
+the probe interval) is `stale`; overall is `degraded` on P4, stale
+state, an unreachable node, a firing critical alert, or deadmesh
+active while the tier is not P4. `ngpfi health` reads state files
+directly (no daemon needed); exit 0 ok / 4 degraded / 3 only when
+unprovisioned (no config and no state files at all).
+
+### REST API + embedded web UI (ADR-024)
+
+One address serves `/metrics` + `/api/v1/*` + `/` — the daemon's
+existing `net/http` server, loopback by default (`127.0.0.1:9100`),
+MGMT-VLAN bind behind the nftables rule for multi-node scrape.
+No token auth in Phase 5 (deferred to Phase 6); non-loopback binds
+are MGMT-VLAN-only, with loopback + SSH forward as the fallback.
+All endpoints return the frozen envelope
+`{"status": "ok"|"degraded"|"error", "data": {...}, "message": "..."}`;
+exit-code → HTTP: 0→200, 2→422, 3→412, 4→200 + degraded. The static
+SPA (`cli/internal/webui`, embedded via `go:embed`, no Node/build
+step) polls the API every 5 s and has five sections (Uplink /
+Optimizer / DTN / Deadmesh / Alerts). Deferred endpoints —
+`GET /api/v1/services`, `POST /api/v1/services/{name}/start|stop`,
+`GET /api/v1/logs`, `GET /api/v1/doctor` — return 404 with the
+envelope, not stubs. `docs/api/openapi.yaml` is the hand-written
+minimal OpenAPI 3.1 spec, pinned byte-identical to the handler spec
+by test.
+
+Implemented endpoints: `GET /api/v1/version|health|uplink/status|
+mesh/peers|dtn/queue|optimizer/status|deadmesh/status|alerts|
+controller/inventory|ha/status`, `POST /api/v1/uplink/failover|
+dtn/flush`, `GET /api/v1/openapi.yaml`.
+
+### Metrics (§4, ADR-027)
+
+New metrics use the exact `ngpfi_*` names; the frozen DTN `dtn_*`
+names are kept (`dtn_queue_depth`, `dtn_oldest_bundle_age_seconds`,
+`dtn_bundles_enqueued_total`, `dtn_bundles_flushed_total`).
+`ngpfi_dtn_queue_depth` never existed — a dashboard or rule that
+references it shows empty panels / never fires.
+
+| Metric | Meaning |
+|---|---|
+| `ngpfi_uplink_healthy{tier}` | 1 when the tier's last probe was healthy |
+| `ngpfi_uplink_active{tier}` | 1 for the active tier, 0 for the others |
+| `ngpfi_uplink_latency_ms{tier}` | Last probe latency (−1 omitted, never a fake 0) |
+| `ngpfi_uplink_transitions_total` | Failover transitions (counter) |
+| `ngpfi_p1_source_info` | 1, labelled with the P1 source (`depin`/`nycwifi`) |
+| `ngpfi_optimizer_score{network}` | Candidate score; ineligible/portal candidates report 0 |
+| `ngpfi_optimizer_selected{network}` | 1 for the selected network |
+| `ngpfi_optimizer_candidates` | Eligible candidate count |
+| `ngpfi_optimizer_enabled` | 1 when the optimizer is enabled |
+| `ngpfi_mesh_peers` | Mesh peer count |
+| `ngpfi_mesh_peer_tq{node}` | Per-peer link quality |
+| `ngpfi_deadmesh_active` | 1 while the deadmesh bridge is up |
+| `ngpfi_ha_master` | 1 when this node holds the VIP (omitted when no `ha-state.json` exists) |
+| `ngpfi_alerts_firing{alert,severity}` | 1 per firing alert |
+
+A DTN-store-nil `/metrics` returns 200 with the non-DTN metrics +
+a `# ngpfi: dtn store unavailable` comment, not 503.
+
+### Dashboards + Prometheus (ADR-028)
+
+Two real Grafana dashboards replace the 3-panel stub, rendered as
+importable JSON (no `#` header — provenance lives in each file's
+`description` field): `grafana/ngpfi-uplink.json` (UID
+`ngpfi-uplink`, 10 panels: per-tier health/latency, P1 source,
+optimizer scores vs the DePIN reference 70, HA master) and
+`grafana/ngpfi-dtn-deadmesh.json` (UID `ngpfi-dtn`, 8 panels: DTN
+depth/age, enqueued/flushed rates, deadmesh, firing alerts). Every
+panel query references only the §4 metrics above (enforced by the
+render, doctor, and chaos tests). Datasource UID `ngpfi-prom`.
+Prometheus runs on the controller and scrapes gateways over the
+MGMT VLAN at `<mgmt-ip>:9100` (per-node mgmt IP: 1 + index of the
+node in `cfg.Nodes` into the mgmt subnet — gn-01 first →
+10.20.99.1), loopback otherwise. Grafana/Prometheus packages are
+installed by the operator; Phase 5 ships config only (O-3).
+
+### Alert rules (ADR-026)
+
+Two evaluators, one name set. The in-daemon evaluator writes
+`alerts.json` + `ngpfi.log` lines (layer `l6-controller`) and
+optionally POSTs `NGPFI_ALERT_WEBHOOK` when the firing set changes;
+the rendered Prometheus rules (`alert-rules.yml`, 8 rules) share
+the names, thresholds, and `for` durations. `GatewayDown`
+(`up{job="ngpfi-gateway"} == 0`) is Prometheus-only by nature —
+only Prometheus can see a gateway that stopped scraping, so it
+never appears in `alerts.json`. The other seven —
+`UplinkTierDown` (90 s), `AllUplinksDown` (90 s, critical),
+`DTNBacklogHigh` (5 m, >100), `DTNOldestBundleStale` (5 m,
+>3600 s), `DeadmeshActiveWhileUplinkUp` (5 m, critical),
+`HAPromotion` (0 s, info), `OptimizerNoCandidates` (10 m) — fire
+in both. No Alertmanager in Phase 5. The controller loop seeds its
+`firstSeen` clock from the previous `alerts.json` on restart so a
+restart does not reset `for` clocks.
+
+### Gateway HA (ADR-025)
+
+`ngpfi render` emits a real `keepalived.conf` per gateway in HA
+deployments (≥2 gateways; first = 100/MASTER, second = 90/BACKUP;
+VIP 10.20.0.1, VRID 51, advert_int 1, preempt, no `auth_pass`) +
+`keepalived.service` (installed, never enabled) + a VRRP
+multicast nftables rule (`ip protocol 112 accept` on mesh).
+`ngpfi-ha-notify <master|backup|fault> <node-id>` writes
+`ha-state.json` atomically; the daemon reads it for
+`ngpfi_ha_master` and the `HAPromotion` alert. `install-gateway.sh`
+step 13 installs keepalived only when the artifact exists
+(2-gateway deployment); package install only on a live
+non-`--root` run as root, otherwise it logs the manual command.
+The 2-gateway fixture is `config/examples/gateway-ha-two.yaml` —
+`full-five-node.yaml` stays 1-gateway (O-4). Promotion within 10 s
+is a hard gate, measured by the sim on the rendered conf
+(3.67–3.68 s measured). The real-keepalived ladder
+(`keepalived -t -f`, VIP assignment, VRRP multicast) is reported
+by the test; in this sandbox rungs 2–3 cannot run (multicast
+sendto blocked with EPERM, raw sockets unavailable, VIP
+assignment needs CAP_NET_ADMIN) — never write "verified against
+real keepalived" for a sandbox run.
+
 ## Phase map
 
 - Phase 0 (done): CLI, schema + validator, deterministic renderer,
@@ -294,6 +470,10 @@ and one edge node per root.
 - Phase 3 (done): HaLow/BATMAN + LoRa/Meshtastic/Reticulum mesh,
   MBN installer, L5 overlay (Reticulum, WireGuard/Tailscale,
   ZeroTier), DTN hooks, gateway-HA promotion measurement.
-- Phase 4: DTN service, deadmesh bridge + activation policy, reboot survival.
-- Phase 5: controller plane, renderer service, dashboards, alerts, web UI.
+- Phase 4 (done): DTN service, deadmesh bridge + activation policy,
+  reboot survival.
+- Phase 5 (done): controller plane, REST API + embedded web UI,
+  `ngpfi_*` metrics, Grafana dashboards + Prometheus scrape design,
+  alert rules (in-daemon + Prometheus), gateway HA as a rendered
+  artifact, `install-controller.sh`, `ngpfi doctor` controller checks.
 - Phase 6: hardening, signed release, full doc verification.

@@ -19,6 +19,12 @@ import (
 
 // Config is the top-level NGP-FI configuration (§6.3).
 type Config struct {
+	// SourcePath is the path the config was loaded from (set by
+	// Load/LoadBytes). It is NOT part of the schema — it identifies the
+	// file the rendered inventory/playbook were generated from
+	// (Phase 5, ADR-028).
+	SourcePath string `yaml:"-" json:"-"`
+
 	Version  int      `yaml:"version" json:"version"`
 	Network  Network  `yaml:"network" json:"network"`
 	Nodes    []Node   `yaml:"nodes" json:"nodes"`
@@ -168,6 +174,7 @@ func LoadBytes(raw []byte, name string) (*Config, map[string]interface{}, error)
 	if len(errs) > 0 {
 		return nil, nil, &ValidationError{Errors: errs}
 	}
+	cfg.SourcePath = name
 	return &cfg, jsonDoc, nil
 }
 

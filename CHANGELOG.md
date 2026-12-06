@@ -5,6 +5,111 @@ once the first release ships; Phase 0–5 use `0.N.0-phaseN` pre-release tags.
 
 ## [Unreleased]
 
+## [0.6.0-phase5] — 2026-12-06
+### Added
+- Controller plane (`cli/internal/controller` + in-daemon `--controller`
+  loop, ADR-023/029): inventory from the config file's nodes, role
+  validation (≤1 controller, 1–2 gateways, HA pair = first two gateways
+  in config order), health aggregation from probe/optimizer/DTN/
+  deadmesh/HA state files + mesh peers (no agent protocol — remote
+  nodes without mesh evidence report `unreachable (no agent protocol —
+  Phase 6)`, never invented as healthy), `ngpfi health` upgraded from
+  the unknown stub (exit 0 ok / 4 degraded / 3 only when
+  unprovisioned), `ngpfi controller inventory|health|alerts`.
+  `config.Config` gains `SourcePath` (set by `Load`/`LoadBytes`, not
+  part of the schema) so `generated_from` and the playbook name the
+  real config file.
+- REST API + web UI (ADR-024): `GET /api/v1/version|health|uplink/
+  status|mesh/peers|dtn/queue|optimizer/status|deadmesh/status|alerts|
+  controller/inventory|ha/status`, `POST /api/v1/uplink/failover|dtn/
+  flush`, served by the daemon's existing net/http server (same
+  address as /metrics, loopback default); minimal static SPA
+  (`cli/internal/webui`, embedded via `go:embed`, no Node/build step)
+  at `/`. Services/logs/doctor endpoints DEFERRED to Phase 6 (404,
+  not stubbed). `docs/api/openapi.yaml` added (hand-written minimal
+  OpenAPI 3.1, exact shapes only, pinned byte-identical to the
+  handler spec by test).
+- Metrics (ADR-027): `ngpfi_uplink_healthy/active/latency_ms/
+  transitions_total`, `ngpfi_p1_source_info`, `ngpfi_optimizer_score/
+  selected/candidates/enabled`, `ngpfi_mesh_peers/peer_tq`,
+  `ngpfi_deadmesh_active`, `ngpfi_ha_master`, `ngpfi_alerts_firing`
+  on the existing /metrics endpoint (DTN `dtn_*` names unchanged;
+  DTN-store-nil now returns 200 with non-DTN metrics instead of 503).
+- Grafana dashboards (ADR-028): rendered `grafana/ngpfi-uplink.json`
+  (10 panels: per-tier health/latency, P1 source, optimizer scores
+  vs DePIN reference 70, HA master) + `grafana/ngpfi-dtn-deadmesh.
+  json` (8 panels: DTN depth/age, enqueued/flushed rates, deadmesh,
+  firing alerts) + provisioning files; Prometheus scrape over the
+  MGMT VLAN (`<mgmt-ip>:9100`) in controller deployments, loopback
+  otherwise. Per-node mgmt IP rule: `MgmtIP(cfg, n)` = 1 + index of
+  n in `cfg.Nodes` into the mgmt subnet (gn-01 first → 10.20.99.1,
+  the same address the gateway UCI bundle already uses via its
+  firstHost rule, so single-gateway deployments see no change).
+  Dashboard legends use the `$label` format — a `{{ssid}}` legend
+  would trip the render test's no-unsubstituted-`{{` assertion.
+- Alert rules (ADR-026): real `alert-rules.yml` — GatewayDown,
+  UplinkTierDown, AllUplinksDown, DTNBacklogHigh,
+  DTNOldestBundleStale, DeadmeshActiveWhileUplinkUp, HAPromotion,
+  OptimizerNoCandidates; in-daemon evaluator (`alerts.json` +
+  `ngpfi.log` + optional `NGPFI_ALERT_WEBHOOK`) mirrors the same
+  names/thresholds except GatewayDown (Prometheus-only).
+- Gateway HA (ADR-025): `ngpfi render` emits real `keepalived.conf`
+  per gateway in HA deployments (VIP 10.20.0.1, VRID 51, 100/90,
+  preempt, no auth_pass) + `keepalived.service` (installed-not-
+  enabled) + VRRP multicast nftables rule; `ngpfi-ha-notify` script
+  writes `ha-state.json`; `install-gateway.sh` keepalived step
+  (step 13). New example `config/examples/gateway-ha-two.yaml` is
+  the 2-gateway fixture for the HA gate — `full-five-node.yaml`
+  stays 1-gateway (its header comment claiming a gn-02 in that file
+  is wrong; O-4).
+- `install-controller.sh` (Phase 5): artifact install, Grafana
+  provisioning, alert-rules install + `promtool check rules` when
+  available, `ngpfi-controller.service` (installed, never enabled —
+  ADR-010). `ngpfi doctor` gains controller checks (inventory,
+  dashboards, alert-rules expr allow-list, API reachability,
+  keepalived config — all Info when absent, never Fail on a
+  non-controller node).
+- Tests: `tests/chaos/controller-five-node.py` (G5-a),
+  `tests/chaos/gateway-loss-alert.py` (G5-c),
+  `tests/chaos/ha-promotion.py` now a hard 10 s gate (G5-d) with
+  the real-keepalived ladder + sandbox caveat,
+  `tests/e2e/controller-api.py`.
+### Fixed
+- Rendered `alert-rules.yml` no longer references the non-existent
+  metrics `ngpfi_uplink_healthy` (now created) and
+  `ngpfi_dtn_queue_depth` (corrected to `dtn_queue_depth`);
+  `grafana-dashboard.json` stub replaced by two real dashboards;
+  `playbook.yml` no longer contains literal `{{ config }}` text.
+- `install-controller.sh` dry-run no longer writes files (the
+  Grafana provisioning heredocs wrote `.tmp` files in dry-run);
+  the render/install step is skipped with a log line in dry-run.
+- `tests/e2e/reticulum_node.py`: the link destination is now
+  recorded as a peer on link establishment, and peers are persisted
+  on every announce — the initiator previously wrote no
+  `reticulum-peers.json` when the responder's announce was lost to
+  LoRa frame loss, so `ngpfi mesh peers` returned degraded after a
+  successful handshake.
+- Reticulum handshake flakiness (4 failures in 7 runs, 2026-12-06):
+  the LoRa hub accepted exactly two endpoint connections and then
+  never accepted again, so a single transient endpoint exit
+  orphaned the link permanently (respawned endpoints sat in the
+  listen backlog until connects were refused); the hub now
+  re-pairs — a dead side tears the pair down, both sockets close,
+  and a fresh pair is accepted (ADR-030). The endpoint no longer
+  dies on a full send buffer (`sendall` on a non-blocking socket
+  raises BlockingIOError — now a wait-for-writability send loop
+  with a 30 s deadline) and logs its exit reason with a timestamp.
+  The responder no longer exits 10 s after its first echo — it
+  exits after 75 s with no link packet, so the initiator's retries
+  (one per ~35 s cycle) always find a live peer that re-echoes.
+  The initiator's echo wait now wakes at once when the link closes
+  instead of burning the full 90 s on a dead link. After these
+  fixes the handshake passed 3/3 consecutive runs (RTTs 5.5–6.9 s).
+- `tests/chaos/gateway-loss-alert.py`: taking down the four uplink
+  providers is not enough to kill P1 when the optimizer has
+  attached it to nycwifi — the test now also takes down all three
+  emulated Wi-Fi networks.
+
 ## [0.5.0-phase4] — 2026-12-06
 ### Added
 - DTN Bundle Protocol v7 queue service (`cli/internal/dtn`):

@@ -2,6 +2,7 @@ package render
 
 import (
 	"bytes"
+	"encoding/json"
 	"encoding/xml"
 	"os"
 	"path/filepath"
@@ -88,7 +89,7 @@ func TestArtifactsPerRole(t *testing.T) {
 		"gn-01":  {"openwrt-uci/network", "nftables.rules", "policy-routing.conf", "health-probe.service", "dtn-queue.service", "deadmesh.service", "prometheus.yml", "split-dns.conf", "uci-defaults/50-ngpfi", "openwrt-image/README"},
 		"en-01":  {"hostapd.conf", "dnsmasq.conf", "nftables.rules", "virtualap.profile", "docker-compose.yml", "split-dns.conf", "services/homedroid/docker-compose.yml", "services/podroid/docker-compose.yml"},
 		"mbn-01": {"batman-adv.conf", "halow.conf", "meshtastic-channel.yaml", "reticulum.conf", "gate-advertisement.conf"},
-		"cn-01":  {"inventory.json", "playbook.yml", "grafana-dashboard.json", "alert-rules.yml"},
+		"cn-01":  {"inventory.json", "playbook.yml", "grafana/ngpfi-uplink.json", "grafana/ngpfi-dtn-deadmesh.json", "alert-rules.yml", "nftables.rules"},
 	}
 	for node, names := range want {
 		for _, name := range names {
@@ -186,6 +187,9 @@ func TestTemplatesMatchLayers(t *testing.T) {
 		"templates/homedroid/docker-compose.yml.tmpl": "layers/l3-service/homedroid/docker-compose.yml.tmpl",
 		"templates/podroid/docker-compose.yml.tmpl":   "layers/l3-service/podroid/docker-compose.yml.tmpl",
 		"templates/termux/proot-profile.sh.tmpl":      "layers/l3-service/termux/proot-profile.sh.tmpl",
+		"templates/grafana/ngpfi-uplink.json":         "layers/l6-controller/grafana/ngpfi-uplink.json",
+		"templates/grafana/ngpfi-dtn-deadmesh.json":   "layers/l6-controller/grafana/ngpfi-dtn-deadmesh.json",
+		"templates/layers/l2-router/gateway-ha/keepalived.conf.tmpl": "layers/l2-router/gateway-ha/keepalived.conf.tmpl",
 	}
 	embedded := map[string]string{
 		"templates/virtualap/hostapd.conf.tmpl":       tmplHostapd,
@@ -201,6 +205,9 @@ func TestTemplatesMatchLayers(t *testing.T) {
 		"templates/homedroid/docker-compose.yml.tmpl": tmplHomedroid,
 		"templates/podroid/docker-compose.yml.tmpl":   tmplPodroid,
 		"templates/termux/proot-profile.sh.tmpl":      tmplTermux,
+		"templates/grafana/ngpfi-uplink.json":         tmplGrafanaUplink,
+		"templates/grafana/ngpfi-dtn-deadmesh.json":   tmplGrafanaDTN,
+		"templates/layers/l2-router/gateway-ha/keepalived.conf.tmpl": tmplKeepalived,
 	}
 	for emb, layer := range pairs {
 		data, err := os.ReadFile(filepath.Join(root, layer))
@@ -617,5 +624,236 @@ func TestEdgeServicePlane(t *testing.T) {
 	combined := en("docker-compose.yml")
 	if !strings.Contains(combined, "jellyfin:") || !strings.Contains(combined, "vaultwarden:") {
 		t.Error("combined edge compose does not aggregate the service apps")
+	}
+}
+
+// Phase 5 (ADR-023–029): controller artifacts are real — inventory from
+// the config, playbook naming the config file, two importable Grafana
+// dashboards with real-metric queries, 8 alert rules sharing the
+// in-daemon evaluator's names/thresholds, and a controller firewall
+// that opens 9100/tcp only from MGMT.
+func TestControllerPhase5Artifacts(t *testing.T) {
+	cfg := loadExample(t, "full-five-node.yaml")
+	files := renderAll(t, cfg, t.TempDir())
+	cn := func(name string) string {
+		data, ok := files[filepath.Join("cn-01", name)]
+		if !ok {
+			t.Fatalf("controller missing artifact %s", name)
+		}
+		return string(data)
+	}
+	// Inventory: real mgmt IPs, generated_from names the config file.
+	inv := cn("inventory.json")
+	var invDoc struct {
+		Nodes []struct {
+			ID string `json:"id"`
+			Role string `json:"role"`
+			MgmtIP string `json:"mgmt_ip"`
+			HAPeer *struct {
+				Priority int `json:"priority"`
+				State string `json:"state"`
+			} `json:"ha,omitempty"`
+		} `json:"nodes"`
+		HAPair *struct {
+			VirtualIP string `json:"virtual_ip"`
+			VRID int `json:"vrid"`
+		} `json:"ha_pair,omitempty"`
+		GeneratedFrom string `json:"generated_from"`
+	}
+	if err := json.Unmarshal([]byte(inv), &invDoc); err != nil {
+		t.Fatalf("inventory.json is not valid JSON: %v", err)
+	}
+	if len(invDoc.Nodes) != 5 {
+		t.Fatalf("inventory has %d nodes, want 5", len(invDoc.Nodes))
+	}
+	if invDoc.Nodes[0].MgmtIP != "10.20.99.1" {
+		t.Errorf("gn-01 mgmt ip = %q, want 10.20.99.1", invDoc.Nodes[0].MgmtIP)
+	}
+	if !strings.HasSuffix(invDoc.GeneratedFrom, "full-five-node.yaml") {
+		t.Errorf("generated_from = %q, want the config path", invDoc.GeneratedFrom)
+	}
+	if invDoc.HAPair != nil {
+		t.Error("single-gateway inventory must not have an HA pair")
+	}
+	// Playbook names the real config file, never a placeholder.
+	pb := cn("playbook.yml")
+	if strings.Contains(pb, "{{") {
+		t.Error("playbook.yml still contains an unsubstituted placeholder")
+	}
+	if !strings.Contains(pb, "ngpfi render full-five-node.yaml") || !strings.Contains(pb, "ngpfi apply full-five-node.yaml") {
+		t.Errorf("playbook.yml does not name the config file:\n%s", pb)
+	}
+	// Dashboards: valid JSON, right UIDs, queries use only real
+	// metrics (frozen ngpfi_* and dtn_* names), legends use $label
+	// syntax, and no {{...}} placeholder survives anywhere.
+	for _, dash := range []struct {
+		name string
+		uid  string
+		want []string
+	}{
+		{"grafana/ngpfi-uplink.json", "ngpfi-uplink", []string{"ngpfi_uplink_active", "ngpfi_uplink_healthy", "ngpfi_uplink_latency_ms", "ngpfi_uplink_transitions_total", "ngpfi_p1_source_info", "ngpfi_optimizer_score", "ngpfi_optimizer_selected", "ngpfi_mesh_peers", "ngpfi_mesh_peer_tq", "ngpfi_alerts_firing"}},
+		{"grafana/ngpfi-dtn-deadmesh.json", "ngpfi-dtn", []string{"dtn_queue_depth", "dtn_oldest_bundle_age_seconds", "dtn_bundles_enqueued_total", "dtn_bundles_flushed_total", "ngpfi_deadmesh_active", "ngpfi_ha_master", "ngpfi_alerts_firing"}},
+	} {
+		body := cn(dash.name)
+		var doc struct {
+			UID    string `json:"uid"`
+			Panels []struct {
+				Targets []struct {
+					Expr string `json:"expr"`
+				} `json:"targets"`
+			} `json:"panels"`
+		}
+		if err := json.Unmarshal([]byte(body), &doc); err != nil {
+			t.Fatalf("%s is not valid JSON: %v", dash.name, err)
+		}
+		if doc.UID != dash.uid {
+			t.Errorf("%s uid = %q, want %q", dash.name, doc.UID, dash.uid)
+		}
+		if len(doc.Panels) < 7 {
+			t.Errorf("%s has %d panels, want at least 7", dash.name, len(doc.Panels))
+		}
+		var exprs []string
+		for _, p := range doc.Panels {
+			for _, tg := range p.Targets {
+				exprs = append(exprs, tg.Expr)
+			}
+		}
+		joined := strings.Join(exprs, "\n")
+		for _, w := range dash.want {
+			if !strings.Contains(joined, w) {
+				t.Errorf("%s is missing a query for %s", dash.name, w)
+			}
+		}
+		// No unsubstituted placeholder, no invented metric names.
+		if strings.Contains(body, "{{") {
+			t.Errorf("%s contains an unsubstituted {{...}} placeholder", dash.name)
+		}
+		if strings.Contains(body, "ngpfi_dtn_queue_depth") {
+			t.Errorf("%s references the non-existent ngpfi_dtn_queue_depth (frozen name is dtn_queue_depth)", dash.name)
+		}
+	}
+	// Alert rules: all 8, with the frozen metric names.
+	al := cn("alert-rules.yml")
+	for _, rule := range []string{"GatewayDown", "UplinkTierDown", "AllUplinksDown", "DTNBacklogHigh", "DTNOldestBundleStale", "DeadmeshActiveWhileUplinkUp", "HAPromotion", "OptimizerNoCandidates"} {
+		if !strings.Contains(al, "- alert: "+rule) {
+			t.Errorf("alert-rules.yml is missing %s", rule)
+		}
+	}
+	if strings.Count(al, "- alert:") != 8 {
+		t.Errorf("alert-rules.yml has %d rules, want 8", strings.Count(al, "- alert:"))
+	}
+	if strings.Contains(al, "ngpfi_uplink_healthy == 0") || strings.Contains(al, "ngpfi_dtn_queue_depth") {
+		t.Error("alert-rules.yml uses a non-existent metric name")
+	}
+	if !strings.Contains(al, `ngpfi_uplink_healthy{tier="P1"} == 0`) {
+		t.Error("UplinkTierDown must scope to tier P1")
+	}
+	// Controller firewall: 9100/tcp from MGMT only, default-deny.
+	nft := cn("nftables.rules")
+	if !strings.Contains(nft, "tcp dport 9100") {
+		t.Error("controller nftables.rules does not open 9100/tcp")
+	}
+	if !strings.Contains(nft, "policy drop") {
+		t.Error("controller nftables.rules is not default-deny")
+	}
+	// No rendered controller artifact contains a render-style
+	// {{...}} placeholder. alert-rules.yml legitimately contains
+	// Prometheus annotation templating ({{ $labels.instance }}) —
+	// that is a Prometheus feature, not a render placeholder, so it
+	// is checked separately: every {{ there must be a $labels one.
+	for _, name := range []string{"inventory.json", "playbook.yml", "nftables.rules"} {
+		if strings.Contains(cn(name), "{{") {
+			t.Errorf("controller artifact %s contains an unsubstituted placeholder", name)
+		}
+	}
+	for _, line := range strings.Split(cn("alert-rules.yml"), "\n") {
+		if strings.Contains(line, "{{") && !strings.Contains(line, "{{ $labels.") {
+			t.Errorf("alert-rules.yml contains a non-Prometheus placeholder: %q", line)
+		}
+	}
+}
+
+// Phase 5 (ADR-025): a two-gateway deployment renders keepalived.conf
+// per gateway (100/MASTER vs 90/BACKUP, no auth_pass, notify script
+// wired) plus the installed-not-enabled unit, and the gateway
+// firewall carries the VRRP rule. A single-gateway deployment renders
+// neither.
+func TestGatewayHAArtifacts(t *testing.T) {
+	cfg := loadExample(t, "full-five-node.yaml")
+	// No 2-gateway example config ships yet (O-4), so the pair is
+	// built in memory from the 5-node config.
+	cfg.Nodes = append(append([]config.Node{}, cfg.Nodes...), config.Node{ID: "gn-02", Role: "gateway", Hardware: "x86_64"})
+	files := renderAll(t, cfg, t.TempDir())
+	gn := func(node, name string) string {
+		data, ok := files[filepath.Join(node, name)]
+		if !ok {
+			t.Fatalf("node %s missing artifact %s", node, name)
+		}
+		return string(data)
+	}
+	for _, tc := range []struct {
+		node     string
+		state    string
+		priority string
+	}{
+		{"gn-01", "MASTER", "100"},
+		{"gn-02", "BACKUP", "90"},
+	} {
+		ka := gn(tc.node, "keepalived.conf")
+		for _, want := range []string{
+			"state " + tc.state,
+			"priority " + tc.priority,
+			"virtual_router_id 51",
+			"10.20.0.1/16",
+			`notify_master "/usr/local/bin/ngpfi-ha-notify master ` + tc.node + `"`,
+			"preempt",
+		} {
+			if !strings.Contains(ka, want) {
+				t.Errorf("%s keepalived.conf missing %q", tc.node, want)
+			}
+		}
+		// No auth *directives* (ADR-016): the template's comment
+		// mentions auth_pass to forbid it, so the check is on
+		// directive lines, not the substring.
+		for _, line := range strings.Split(ka, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "auth_pass") || strings.HasPrefix(trimmed, "auth_type") {
+				t.Errorf("%s keepalived.conf contains an auth directive (ADR-016): %q", tc.node, line)
+			}
+		}
+		if strings.Contains(ka, "{{") {
+			t.Errorf("%s keepalived.conf contains an unsubstituted placeholder", tc.node)
+		}
+		svc := gn(tc.node, "keepalived.service")
+		if !strings.Contains(svc, "must not be enabled yet") {
+			t.Errorf("%s keepalived.service must say it is not enabled yet (ADR-010)", tc.node)
+		}
+		nft := gn(tc.node, "nftables.rules")
+		if !strings.Contains(nft, "ip protocol 112 accept") {
+			t.Errorf("%s nftables.rules is missing the VRRP rule", tc.node)
+		}
+	}
+	// Prometheus targets are the gateways' mgmt IPs, not localhost.
+	prom := gn("gn-01", "prometheus.yml")
+	if strings.Contains(prom, "localhost:9100") {
+		t.Error("prometheus.yml must not scrape localhost (ADR-028)")
+	}
+	if !strings.Contains(prom, "10.20.99.1:9100") || !strings.Contains(prom, "10.20.99.6:9100") {
+		t.Errorf("prometheus.yml targets are wrong:\n%s", prom)
+	}
+}
+
+func TestGatewaySingleNoKeepalived(t *testing.T) {
+	cfg := loadExample(t, "full-five-node.yaml")
+	files := renderAll(t, cfg, t.TempDir())
+	if _, ok := files[filepath.Join("gn-01", "keepalived.conf")]; ok {
+		t.Error("single-gateway deployment must not render keepalived.conf")
+	}
+	if _, ok := files[filepath.Join("gn-01", "keepalived.service")]; ok {
+		t.Error("single-gateway deployment must not render keepalived.service")
+	}
+	nft := string(files[filepath.Join("gn-01", "nftables.rules")])
+	if strings.Contains(nft, "ip protocol 112") {
+		t.Error("single-gateway nftables.rules must not carry the VRRP rule")
 	}
 }

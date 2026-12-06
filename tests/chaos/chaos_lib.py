@@ -63,9 +63,14 @@ def check(name, ok, detail=""):
 
 
 class ChaosEnv:
-    """One injector + one daemon, in a temp dir, 1 s probes."""
+    """One injector + one daemon, in a temp dir, 1 s probes.
 
-    def __init__(self, port=None):
+    config: deployment config path (default nyc-wifi-gateway.yaml).
+    controller: run the daemon with --controller (Phase 5 loop + API).
+    node_id: this host's node id for health attribution (--node-id).
+    """
+
+    def __init__(self, port=None, config=None, controller=False, node_id=None):
         # Default: a fresh ephemeral port per run. An explicit port is
         # allowed for debugging, but two runs on one port is a
         # collision, not a feature — see _free_port.
@@ -78,6 +83,9 @@ class ChaosEnv:
         self.deadmesh_port = _free_port()
         self.tmp = tempfile.mkdtemp(prefix="ngpfi-chaos-")
         self.state_dir = os.path.join(self.tmp, "state")
+        self.config = config or CONFIG
+        self.controller = controller
+        self.node_id = node_id
         os.makedirs(self.state_dir)
         self.injector_proc = None
         self.daemon_proc = None
@@ -95,15 +103,19 @@ class ChaosEnv:
         self.daemon_log = open(os.path.join(self.tmp, "daemon.log"), "w")
         env = dict(os.environ)
         env.update(self.extra_env)
-        self.daemon_proc = subprocess.Popen(
-            [NGPFI, "daemon", "--config", CONFIG,
+        cmd = [NGPFI, "daemon", "--config", self.config,
              "--prober", "sim", "--routing", "sim",
              "--probe-interval", "1",
              "--fault-injector", f"http://127.0.0.1:{self.port}",
              "--metrics-addr", f"127.0.0.1:{self.metrics_port}",
              "--deadmesh-listen", f"127.0.0.1:{self.deadmesh_port}",
-             "--state-dir", self.state_dir],
-            stdout=self.daemon_log, stderr=subprocess.STDOUT, env=env)
+             "--state-dir", self.state_dir]
+        if self.controller:
+            cmd.append("--controller")
+        if self.node_id:
+            cmd += ["--node-id", self.node_id]
+        self.daemon_proc = subprocess.Popen(
+            cmd, stdout=self.daemon_log, stderr=subprocess.STDOUT, env=env)
         # The daemon must be alive and writing state.
         self.wait_for(lambda: os.path.exists(self.probe_state_path()),
                       timeout=10, desc="daemon writes probe-state.json")
@@ -236,6 +248,38 @@ class ChaosEnv:
         url = f"http://127.0.0.1:{self.metrics_port}/metrics"
         with urllib.request.urlopen(url, timeout=5) as r:
             return r.read().decode()
+
+    # --- Phase 5: alerts + API ---
+
+    def alerts(self):
+        """alerts.json; missing = no alerts firing yet."""
+        p = os.path.join(self.state_dir, "alerts.json")
+        if not os.path.exists(p):
+            return {"firing": []}
+        with open(p) as f:
+            return json.load(f)
+
+    def api_get(self, path):
+        """GET one /api/v1/* endpoint from the daemon; returns
+        (status_code, envelope dict)."""
+        url = f"http://127.0.0.1:{self.metrics_port}{path}"
+        try:
+            with urllib.request.urlopen(url, timeout=5) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def api_post(self, path, body):
+        """POST one /api/v1/* endpoint; returns (status, envelope)."""
+        url = f"http://127.0.0.1:{self.metrics_port}{path}"
+        data = json.dumps(body).encode()
+        req = urllib.request.Request(url, data=data, method="POST")
+        req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
 
     def deadmesh_state(self):
         """deadmesh-state.json; missing = inactive ({})."""

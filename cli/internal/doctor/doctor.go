@@ -5,13 +5,19 @@
 package doctor
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // Severity of a check result.
@@ -218,6 +224,280 @@ firewallDone:
 		add("security.default-credentials", Pass, "no default-credential markers found in NGP-FI state/config")
 	}
 	return rep
+}
+
+// AddCheck appends one check and updates the summary counts.
+func (r *Report) AddCheck(c Check) {
+	r.Checks = append(r.Checks, c)
+	switch c.Severity {
+	case Pass:
+		r.Passes++
+	case Warn:
+		r.Warnings++
+	case Fail:
+		r.Failures++
+	}
+}
+
+// knownMetrics is the §4 metric allow-list (ADR-027): every metric
+// name an alert-rule expression may reference, plus Prometheus's own
+// `up`. The frozen dtn_* names are kept unprefixed —
+// ngpfi_dtn_queue_depth never existed and must be caught here.
+var knownMetrics = map[string]bool{
+	"up": true,
+	"ngpfi_uplink_healthy": true, "ngpfi_uplink_active": true,
+	"ngpfi_uplink_latency_ms": true, "ngpfi_uplink_transitions_total": true,
+	"ngpfi_p1_source_info": true,
+	"ngpfi_optimizer_score": true, "ngpfi_optimizer_selected": true,
+	"ngpfi_optimizer_candidates": true, "ngpfi_optimizer_enabled": true,
+	"ngpfi_mesh_peers": true, "ngpfi_mesh_peer_tq": true,
+	"ngpfi_deadmesh_active": true, "ngpfi_ha_master": true,
+	"ngpfi_alerts_firing": true,
+	"dtn_queue_depth": true, "dtn_oldest_bundle_age_seconds": true,
+	"dtn_bundles_enqueued_total": true, "dtn_bundles_flushed_total": true,
+}
+
+// RunControllerChecks runs the Phase 5 controller checks (brief §1
+// task 8). stateDir is the daemon state dir; configNodeCount is the
+// node count of the loaded deployment config (hasConfig false when
+// no config was found). Every check is Info when its files are
+// absent — never Fail on a node that is not a controller. The API
+// check warns, never fails, when the daemon is down.
+func RunControllerChecks(stateDir string, configNodeCount int, hasConfig bool) []Check {
+	var out []Check
+	add := func(name string, sev Severity, format string, args ...interface{}) {
+		out = append(out, Check{Name: name, Severity: sev, Detail: fmt.Sprintf(format, args...)})
+	}
+
+	// --- inventory.json ---
+	invPath := filepath.Join(stateDir, "inventory", "inventory.json")
+	if data, err := os.ReadFile(invPath); err != nil {
+		add("controller.inventory", Info, "no inventory installed at %s (run install-controller.sh --config <file>)", invPath)
+	} else {
+		var inv struct {
+			Nodes []struct {
+				ID string `json:"id"`
+			} `json:"nodes"`
+		}
+		if err := json.Unmarshal(data, &inv); err != nil {
+			add("controller.inventory", Fail, "inventory.json does not parse: %v", err)
+		} else if hasConfig && len(inv.Nodes) != configNodeCount {
+			add("controller.inventory", Fail, "inventory has %d node(s), config has %d", len(inv.Nodes), configNodeCount)
+		} else {
+			add("controller.inventory", Pass, "inventory.json parses, %d node(s)", len(inv.Nodes))
+		}
+	}
+
+	// --- dashboards ---
+	dashDir := filepath.Join(stateDir, "dashboards")
+	entries, err := os.ReadDir(dashDir)
+	if err != nil {
+		add("controller.dashboards", Info, "no dashboards installed at %s (run install-controller.sh --config <file>)", dashDir)
+	} else {
+		var names []string
+		bad := ""
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			names = append(names, e.Name())
+			data, err := os.ReadFile(filepath.Join(dashDir, e.Name()))
+			if err != nil {
+				bad = fmt.Sprintf("cannot read %s: %v", e.Name(), err)
+				break
+			}
+			var doc struct {
+				UID string `json:"uid"`
+			}
+			if err := json.Unmarshal(data, &doc); err != nil {
+				bad = fmt.Sprintf("%s does not parse as JSON: %v", e.Name(), err)
+				break
+			}
+			if doc.UID == "" {
+				bad = fmt.Sprintf("%s has no uid (not importable)", e.Name())
+				break
+			}
+		}
+		if bad != "" {
+			add("controller.dashboards", Fail, "%s", bad)
+		} else if len(names) == 0 {
+			add("controller.dashboards", Info, "dashboards directory %s is empty", dashDir)
+		} else {
+			add("controller.dashboards", Pass, "%d dashboard(s) parse: %s", len(names), strings.Join(names, ", "))
+		}
+	}
+
+	// --- alert rules ---
+	rulesPath := "/etc/prometheus/rules.d/ngpfi.yml"
+	if data, err := os.ReadFile(rulesPath); err != nil {
+		add("controller.alert-rules", Info, "no alert rules installed at %s (run install-controller.sh --config <file>)", rulesPath)
+	} else {
+		var doc struct {
+			Groups []struct {
+				Rules []struct {
+					Alert string `yaml:"alert"`
+					Expr  string `yaml:"expr"`
+					For   string `yaml:"for"`
+				} `yaml:"rules"`
+			} `yaml:"groups"`
+		}
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			add("controller.alert-rules", Fail, "alert-rules.yml does not parse as YAML: %v", err)
+		} else {
+			n := 0
+			var bad []string
+			for _, g := range doc.Groups {
+				for _, r := range g.Rules {
+					n++
+					if r.Alert == "" || r.Expr == "" {
+						bad = append(bad, "rule without alert/expr")
+						continue
+					}
+					for _, tok := range metricTokens(r.Expr) {
+						if !knownMetrics[tok] {
+							bad = append(bad, fmt.Sprintf("rule %s references unknown metric %s", r.Alert, tok))
+						}
+					}
+				}
+			}
+			switch {
+			case n == 0:
+				add("controller.alert-rules", Fail, "alert-rules.yml parses but contains no rules")
+			case len(bad) > 0:
+				add("controller.alert-rules", Fail, "%s", strings.Join(bad, "; "))
+			default:
+				add("controller.alert-rules", Pass, "%d rule(s), every expr references known metrics", n)
+			}
+		}
+	}
+
+	// --- API reachability (metrics-addr) ---
+	addrPath := filepath.Join(stateDir, "metrics-addr")
+	addrData, err := os.ReadFile(addrPath)
+	if err != nil {
+		add("controller.api", Info, "no metrics-addr file (daemon not running or HTTP disabled)")
+	} else {
+		addr := strings.TrimSpace(string(addrData))
+		client := &http.Client{Timeout: 2 * time.Second}
+		resp, err := client.Get("http://" + addr + "/api/v1/health")
+		if err != nil {
+			add("controller.api", Warn, "GET /api/v1/health on %s failed: %v (daemon may be down)", addr, err)
+		} else {
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				add("controller.api", Warn, "GET /api/v1/health on %s returned HTTP %d", addr, resp.StatusCode)
+			} else {
+				add("controller.api", Pass, "GET /api/v1/health on %s returned 200", addr)
+			}
+		}
+	}
+
+	// --- keepalived (HA) ---
+	kaPath := "/etc/keepalived/keepalived.conf"
+	if _, err := os.Stat(kaPath); err != nil {
+		add("controller.ha", Info, "no keepalived.conf installed (single-gateway deployment, or install with ngpfi apply)")
+	} else if keepalived, err := exec.LookPath("keepalived"); err == nil {
+		cmd := exec.Command(keepalived, "-t", "-f", kaPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			add("controller.ha", Fail, "keepalived -t failed for %s: %v (%s)", kaPath, err, strings.TrimSpace(string(out)))
+		} else {
+			add("controller.ha", Pass, "keepalived -t passed for %s", kaPath)
+		}
+	} else {
+		// Structural check: the VRRP block must be present and no
+		// auth directives (ADR-016).
+		data, _ := os.ReadFile(kaPath)
+		body := string(data)
+		missing := []string{}
+		for _, want := range []string{"vrrp_instance", "virtual_router_id", "virtual_ipaddress"} {
+			if !strings.Contains(body, want) {
+				missing = append(missing, want)
+			}
+		}
+		badAuth := false
+		for _, line := range strings.Split(body, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "auth_pass") || strings.HasPrefix(trimmed, "auth_type") {
+				badAuth = true
+			}
+		}
+		switch {
+		case len(missing) > 0:
+			add("controller.ha", Fail, "keepalived.conf is missing %s (keepalived binary absent — structural check only)", strings.Join(missing, ", "))
+		case badAuth:
+			add("controller.ha", Fail, "keepalived.conf contains an auth directive (ADR-016)")
+		default:
+			add("controller.ha", Pass, "keepalived.conf is structurally valid (keepalived binary absent — structural check only)")
+		}
+	}
+	return out
+}
+
+// metricTokens extracts the metric-like identifiers from a PromQL
+// expression: ngpfi_* / dtn_* / up tokens. Label selectors {...},
+// grouping clauses (on/ignoring/by/without/group_left/group_right),
+// and function names are not metrics — their contents are label
+// names, not metric names.
+func metricTokens(expr string) []string {
+	// Strip grouping clauses (on(...), by(...), without(...),
+	// ignoring(...), group_left/right(...)) — their contents are
+	// label names. Balanced-paren scan, keyword by keyword.
+	for _, kw := range []string{"on(", "ignoring(", "by(", "without(", "group_left(", "group_right("} {
+		for {
+			i := strings.Index(expr, kw)
+			if i < 0 {
+				break
+			}
+			depth := 0
+			j := i + len(kw) - 1 // at the '('
+			for ; j < len(expr); j++ {
+				if expr[j] == '(' {
+					depth++
+				} else if expr[j] == ')' {
+					depth--
+					if depth == 0 {
+						break
+					}
+				}
+			}
+			if j >= len(expr) {
+				break
+			}
+			expr = expr[:i] + " " + expr[j+1:]
+		}
+	}
+	// Strip label selectors {…} — their contents are label
+	// names/values, not metrics.
+	for {
+		start := strings.Index(expr, "{")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(expr[start:], "}")
+		if end < 0 {
+			break
+		}
+		expr = expr[:start] + " " + expr[start+end+1:]
+	}
+	keywords := map[string]bool{
+		"and": true, "or": true, "unless": true,
+		"sum": true, "rate": true, "changes": true, "increase": true,
+		"avg": true, "min": true, "max": true, "count": true,
+	}
+	var out []string
+	for _, tok := range strings.FieldsFunc(expr, func(r rune) bool {
+		return !(r == '_' || r == ':' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'))
+	}) {
+		if tok == "" || keywords[tok] {
+			continue
+		}
+		// Skip numbers and durations (5m, 90s, 1h).
+		if tok[0] >= '0' && tok[0] <= '9' {
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
 }
 
 // ExitCode maps a report to the §6.1 exit codes: 0 clean, 3 any failure,

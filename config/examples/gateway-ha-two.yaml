@@ -1,0 +1,50 @@
+# NGP-FI example: two-gateway HA pair (Phase 5, ADR-016)
+# The 5-node example (full-five-node.yaml) has ONE gateway, so the
+# keepalived.conf for the HA gate is rendered from THIS file: gn-01
+# (MASTER, priority 100) + gn-02 (BACKUP, priority 90) share the
+# virtual IP 10.20.0.1 (VRID 51). The chaos test
+# tests/chaos/ha-promotion.py renders this config with the real
+# binary and asserts the rendered confs match the sim topology
+# (sim/topology/gateway-ha.yml) that the promotion measurement runs
+# against. Do not add a gn-02 to full-five-node.yaml (O-4).
+version: 1
+network:
+  mesh_subnet: 10.20.0.0/16
+  client_pool: 10.20.10.0/24
+  service_subnet: 10.20.20.0/24
+  mgmt_subnet: 10.20.99.0/24
+  dns:
+    local_domain: mesh.local
+    upstream: [system]
+nodes:
+  - id: gn-01
+    role: gateway
+    hardware: legacy-pc
+    uplinks: [depin, tvws, cellular, lora]
+    interfaces: {wan: eth0, lan: eth1, mesh: eth2, mgmt: eth3}
+  - id: gn-02
+    role: gateway
+    hardware: legacy-pc
+    uplinks: [depin, tvws, cellular, lora]
+    interfaces: {wan: eth0, lan: eth1, mesh: eth2, mgmt: eth3}
+  - id: mbn-01
+    role: mesh_backbone
+    hardware: rpi5
+    radios: [halow, lora]
+uplink:
+  failover: strict-priority
+  probe_interval_s: 30
+  down_threshold: 3
+  up_threshold: 5
+  dtn_on_p4: true
+  providers:
+    depin: {adapter: mock}
+    tvws: {adapter: mock}
+    cellular: {adapter: mock, interface: wwan0}
+    lora: {adapter: mock, device: /dev/ttyUSB0}
+security:
+  reticulum: {enabled: true, identity_path: /var/lib/ngpfi/reticulum}
+  firewall_default: deny
+  wireguard_overlay: tailscale
+power:
+  mode: none

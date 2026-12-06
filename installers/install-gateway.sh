@@ -1,12 +1,13 @@
 #!/bin/sh
-# NGP-FI Gateway Node installer — Phase 4.
+# NGP-FI Gateway Node installer — Phase 5.
 # Full provisioning: OpenWrt x86 image handling + UCI bundle apply,
 # policy-routing tables, nftables ruleset install (default-deny),
 # health-probe daemon unit (Phase 2, real — NOT enabled here),
 # DTN queue + deadmesh units (Phase 4, real — NOT enabled here; the
 # failover daemon manages them), split DNS, optional Wi-Fi client
 # interface (optimizer), L5 overlay artifacts (Phase 3 — validated,
-# never activated), DTN hook script install (Phase 4).
+# never activated), DTN hook script install (Phase 4), HA notify
+# script install (Phase 5, ADR-025).
 # Idempotent; supports --dry-run and --root <dir> (sandbox: every target
 # path is prefixed with the root, so a real run under --root never touches
 # the live system).
@@ -233,4 +234,76 @@ else
     ngpfi_log "DTN hook source missing ($HOOK_SRC) — daemon uses the inline file-op fallback"
 fi
 
-ngpfi_log "gateway installer Phase 4 complete."
+# --- 12. HA notify script (Phase 5, ADR-025): keepalived calls it on
+#     master/backup/fault transitions; it writes ha-state.json for
+#     the controller loop, the API and /metrics. Installed 0755,
+#     copy-if-changed (idempotent). Harmless on a single-gateway
+#     node — keepalived is only configured when the deployment has
+#     two gateways.
+NOTIFY_SRC="$SCRIPT_DIR/../layers/l2-router/gateway-ha/ngpfi-ha-notify.sh"
+NOTIFY_DST="$R/usr/local/bin/ngpfi-ha-notify"
+if [ -f "$NOTIFY_SRC" ]; then
+    ngpfi_ensure_dir "$R/usr/local/bin" 0755
+    ngpfi_copy_if_changed "$NOTIFY_SRC" "$NOTIFY_DST"
+    chmod 0755 "$NOTIFY_DST" 2>/dev/null || true
+    ngpfi_log "HA notify script installed: $NOTIFY_DST (keepalived master/backup/fault)"
+else
+    ngpfi_log "HA notify source missing ($NOTIFY_SRC) — keepalived transitions will not be recorded"
+fi
+
+# --- 13. keepalived / VRRP (Phase 5, ADR-025): only when the
+#     deployment has two gateways — `ngpfi apply` (step 2) installs
+#     keepalived.conf to /etc/keepalived/keepalived.conf and the unit
+#     to /etc/systemd/system/ngpfi-keepalived.service. This step
+#     installs the keepalived package and validates the config.
+#     The package install runs only on a live (non---root) run as
+#     root; under --root the operator installs keepalived on the
+#     target host by hand (the log says how). A failed or skipped
+#     package install never fails the installer — the config is
+#     still rendered and validated.
+KA_CONF="$R/etc/keepalived/keepalived.conf"
+if [ -f "$KA_CONF" ]; then
+    if [ -z "$R" ] && [ "$(id -u)" -eq 0 ]; then
+        if command -v apt-get >/dev/null 2>&1; then
+            ngpfi_log "installing keepalived (apt-get)..."
+            if ! apt-get install -y keepalived; then
+                ngpfi_warn "apt-get install keepalived failed — install it by hand: apt-get install -y keepalived"
+            fi
+        elif command -v opkg >/dev/null 2>&1; then
+            ngpfi_log "installing keepalived (opkg)..."
+            if ! opkg install keepalived; then
+                ngpfi_warn "opkg install keepalived failed — install it by hand: opkg install keepalived"
+            fi
+        else
+            ngpfi_warn "no apt-get/opkg found — install keepalived by hand (Debian/Ubuntu: apt-get install -y keepalived; OpenWrt: opkg install keepalived)"
+        fi
+    else
+        ngpfi_log "keepalived package install skipped under --root / non-root — install it on the target host (apt-get install -y keepalived, or opkg install keepalived)"
+    fi
+    if command -v keepalived >/dev/null 2>&1; then
+        if keepalived -t -f "$KA_CONF"; then
+            ngpfi_log "keepalived config validated: keepalived -t passed for $KA_CONF"
+        else
+            ngpfi_die "keepalived -t failed for $KA_CONF"
+        fi
+    else
+        # Structural check (same list as tests/chaos/ha-promotion.py).
+        missing=""
+        for want in vrrp_instance virtual_router_id priority advert_int virtual_ipaddress preempt notify_master "10.20.0.1"; do
+            if ! grep -q "$want" "$KA_CONF"; then
+                missing="$missing $want"
+            fi
+        done
+        if [ -n "$missing" ]; then
+            ngpfi_die "keepalived.conf is missing:$missing (structural check)"
+        fi
+        if grep -qE '^[[:space:]]*auth_(pass|type)[[:space:]]' "$KA_CONF"; then
+            ngpfi_die "keepalived.conf contains an auth directive (ADR-016)"
+        fi
+        ngpfi_log "keepalived config structurally valid (keepalived binary absent — structural check only)"
+    fi
+else
+    ngpfi_log "no keepalived.conf installed (single-gateway deployment, or run with --config) — skipping VRRP step"
+fi
+
+ngpfi_log "gateway installer Phase 5 complete."

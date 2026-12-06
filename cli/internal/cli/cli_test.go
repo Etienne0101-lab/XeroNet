@@ -139,15 +139,18 @@ func TestInitScaffoldsValidConfig(t *testing.T) {
 	}
 }
 
+// Phase 5 (O-8): health without config AND without any daemon state
+// is unprovisioned (exit 3); a config with no daemon state is
+// degraded (exit 4).
 func TestHealthUnprovisionedIsDegraded(t *testing.T) {
 	t.Setenv("NGPFI_STATE_DIR", t.TempDir())
 	// Run from a temp dir with no ngpfi.yaml present.
 	chdir(t, t.TempDir())
-	if code := Execute([]string{"health"}); code != ExitDegraded {
-		t.Fatalf("health without config exited %d, want %d", code, ExitDegraded)
+	if code := Execute([]string{"health"}); code != ExitPrecond {
+		t.Fatalf("health without config exited %d, want %d (unprovisioned)", code, ExitPrecond)
 	}
-	if code := Execute([]string{"--json", "health"}); code != ExitDegraded {
-		t.Fatalf("health --json without config exited %d, want %d", code, ExitDegraded)
+	if code := Execute([]string{"--json", "health"}); code != ExitPrecond {
+		t.Fatalf("health --json without config exited %d, want %d (unprovisioned)", code, ExitPrecond)
 	}
 }
 

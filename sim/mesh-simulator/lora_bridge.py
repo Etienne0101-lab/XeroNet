@@ -152,25 +152,49 @@ class Hub:
     def run(self):
         print(f"lora-hub: listening on {self.uds_path}", flush=True)
         try:
-            while len(self.peers) < 2 and not self.stop.is_set():
-                self.server.settimeout(0.5)
-                try:
-                    conn, _ = self.server.accept()
-                except socket.timeout:
-                    continue
-                self.peers.append(conn)
-                print(f"lora-hub: endpoint {len(self.peers)}/2 connected", flush=True)
-            if len(self.peers) < 2:
-                return
-            a, b = self.peers
-            ta = threading.Thread(target=self._pump, args=(a, b), daemon=True)
-            tb = threading.Thread(target=self._pump, args=(b, a), daemon=True)
-            ta.start()
-            tb.start()
+            # Accept pairs in a loop, not once: an endpoint exits
+            # whenever RNS restarts its pipe subprocess (or the
+            # endpoint itself dies on backpressure), and RNS
+            # respawns it. The old design accepted exactly two
+            # connections and then never accepted again, so a
+            # respawned endpoint sat in the listen backlog until
+            # connects were refused ("hub not reachable") and the
+            # link died permanently after a single transient exit
+            # (observed 2026-12-06: one exit at 02:22:14 killed a
+            # handshake that had already established its link).
+            # Now a dead side tears the pair down: both sockets are
+            # closed so the surviving endpoint exits promptly and
+            # RNS respawns it, and a fresh pair is accepted. RNS
+            # links retry on timeout, so the handshake recovers.
             while not self.stop.is_set():
-                if not ta.is_alive() and not tb.is_alive():
-                    break
-                time.sleep(0.2)
+                self.peers = []
+                while len(self.peers) < 2 and not self.stop.is_set():
+                    self.server.settimeout(0.5)
+                    try:
+                        conn, _ = self.server.accept()
+                    except socket.timeout:
+                        continue
+                    self.peers.append(conn)
+                    print(f"lora-hub: endpoint {len(self.peers)}/2 connected", flush=True)
+                if len(self.peers) < 2:
+                    return
+                a, b = self.peers
+                ta = threading.Thread(target=self._pump, args=(a, b), daemon=True)
+                tb = threading.Thread(target=self._pump, args=(b, a), daemon=True)
+                ta.start()
+                tb.start()
+                while not self.stop.is_set():
+                    if not ta.is_alive() or not tb.is_alive():
+                        break
+                    time.sleep(0.2)
+                for c in self.peers:
+                    try:
+                        c.close()
+                    except OSError:
+                        pass
+                # The old pump threads are daemons bound to the
+                # closed sockets; their next recv/send raises and
+                # they return without touching the fresh pair.
         finally:
             self.stop.set()
             for c in self.peers:
@@ -186,6 +210,37 @@ class Hub:
                 os.unlink(self.uds_path)
             self._write_stats()
             print(f"lora-hub: stopped {self.stats}", flush=True)
+
+
+def _send_all(sock, data):
+    """Send all bytes on a non-blocking socket, waiting for
+    writability instead of dying on backpressure. `sock.sendall`
+    on a non-blocking socket raises BlockingIOError when the
+    kernel buffer is full — the old code caught that as a fatal
+    OSError and exited, which is what killed the endpoint (and,
+    with the old accept-once hub, the link) whenever the hub was
+    slow to drain (it sleeps ~2.5 s per frame modelling LoRa
+    delay). Returns False if the socket closes or stays
+    unwritable for 30 s (the hub is gone; exit and let RNS
+    respawn)."""
+    view = memoryview(data)
+    deadline = time.time() + 30
+    while view:
+        try:
+            n = sock.send(view)
+        except BlockingIOError:
+            if time.time() > deadline:
+                return False
+            _, w, _ = select.select([], [sock], [], 5)
+            if sock not in w:
+                continue
+            continue
+        except (OSError, BrokenPipeError):
+            return False
+        if n == 0:
+            return False
+        view = view[n:]
+    return True
 
 
 def run_endpoint(hub_path):
@@ -204,25 +259,37 @@ def run_endpoint(hub_path):
     sock.setblocking(False)
     stdin_fd = sys.stdin.buffer.fileno()
     stdout = sys.stdout.buffer
+    # Exit reasons are logged with a timestamp: the endpoint used to
+    # die silently mid-handshake (observed 2026-12-06, three runs),
+    # and RNS only reports that it died, never why. Every exit path
+    # below says which one it took.
+    def _exit_why(why):
+        print(f"lora-bridge: endpoint exiting: {why} "
+              f"({time.strftime('%H:%M:%S')})", file=sys.stderr, flush=True)
     try:
         while True:
             readable, _, _ = select.select([stdin_fd, sock], [], [], 0.5)
             if stdin_fd in readable:
                 chunk = os.read(stdin_fd, 65535)
                 if not chunk:
+                    _exit_why("stdin EOF (RNS closed the pipe)")
                     return 0
-                sock.sendall(chunk)
+                if not _send_all(sock, chunk):
+                    _exit_why("send failed / socket unwritable 30 s (hub gone or backpressured)")
+                    return 0
             if sock in readable:
                 try:
                     chunk = sock.recv(65535)
                 except BlockingIOError:
                     chunk = None
                 if chunk == b"":  # hub closed the connection
+                    _exit_why("hub closed the connection")
                     return 0
                 if chunk:
                     stdout.write(chunk)
                     stdout.flush()
-    except (OSError, BrokenPipeError):
+    except (OSError, BrokenPipeError) as e:
+        _exit_why(f"OSError/BrokenPipeError: {e}")
         return 0
     finally:
         try:
