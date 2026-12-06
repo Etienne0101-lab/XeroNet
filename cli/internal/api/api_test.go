@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -57,9 +58,25 @@ func data(t *testing.T, env map[string]interface{}) map[string]interface{} {
 	return d
 }
 
-func TestVersionAndDeferred(t *testing.T) {
+func TestVersionAndReadOnlyRows(t *testing.T) {
 	dir := t.TempDir()
-	ts := newTestServer(t, dir, nil, false)
+	cfg, _, err := config.Load("../../../tests/fixtures/valid/full-five-node.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A log file with 60 lines: the API tail is the last 50.
+	var logLines []string
+	for i := 0; i < 60; i++ {
+		layer := "l4-uplink"
+		if i%2 == 0 {
+			layer = "l6-controller"
+		}
+		logLines = append(logLines, "2026-12-06T00:00:00Z layer="+layer+" line "+strconv.Itoa(i))
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ngpfi.log"), []byte(strings.Join(logLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts := newTestServer(t, dir, cfg, true)
 	code, env := getEnv(t, ts, "/api/v1/version")
 	if code != 200 || env["status"] != "ok" {
 		t.Fatalf("version: %d %v", code, env)
@@ -71,15 +88,112 @@ func TestVersionAndDeferred(t *testing.T) {
 	if d["go"] == nil || d["os"] == nil || d["arch"] == nil {
 		t.Errorf("version data missing go/os/arch: %v", d)
 	}
-	// Deferred Phase 6 rows return 404 with the envelope.
-	for _, p := range []string{"/api/v1/services", "/api/v1/logs", "/api/v1/doctor"} {
-		code, env := getEnv(t, ts, p)
-		if code != 404 || env["status"] != "error" {
-			t.Errorf("GET %s: %d %v, want 404 error envelope", p, code, env)
+	// Phase 6 (ADR-032): services list, logs tail, doctor are
+	// implemented read-only rows now.
+	code, env = getEnv(t, ts, "/api/v1/services")
+	if code != 200 || env["status"] != "ok" {
+		t.Fatalf("services: %d %v, want 200 ok", code, env)
+	}
+	svcs, ok := data(t, env)["services"].([]interface{})
+	if !ok || len(svcs) != 2 {
+		t.Fatalf("services = %v, want the 2 configured edge services", data(t, env)["services"])
+	}
+	code, env = getEnv(t, ts, "/api/v1/logs")
+	if code != 200 || env["status"] != "ok" {
+		t.Fatalf("logs: %d %v, want 200 ok", code, env)
+	}
+	lines, ok := data(t, env)["lines"].([]interface{})
+	if !ok || len(lines) != 50 {
+		t.Fatalf("logs lines = %d, want the last 50 of 60", len(lines))
+	}
+	code, env = getEnv(t, ts, "/api/v1/logs?layer=l6-controller")
+	if code != 200 {
+		t.Fatalf("logs?layer: %d %v", code, env)
+	}
+	lines, _ = data(t, env)["lines"].([]interface{})
+	for _, l := range lines {
+		if !strings.Contains(l.(string), "l6-controller") {
+			t.Fatalf("logs?layer returned an unfiltered line: %q", l)
 		}
+	}
+	code, env = getEnv(t, ts, "/api/v1/doctor")
+	if code != 200 || (env["status"] != "ok" && env["status"] != "degraded") {
+		t.Fatalf("doctor: %d %v, want 200 ok|degraded", code, env)
+	}
+	if data(t, env)["checks"] == nil {
+		t.Fatalf("doctor data has no checks: %v", env)
+	}
+	// Service mutations stay CLI-only: POST start answers 404 with
+	// the envelope, never a stub 200.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/services/homedroid/start", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var penv map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&penv); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 404 || penv["status"] != "error" {
+		t.Errorf("POST services start: %d %v, want 404 error envelope", resp.StatusCode, penv)
 	}
 	// Unknown API path: the mux's bare 404 (no envelope) is fine —
 	// only the documented rows carry the envelope.
+}
+
+// TestRequireToken (ADR-031): with a token configured, every API
+// endpoint except GET /api/v1/health and GET /api/v1/openapi.yaml
+// requires Authorization: Bearer <token>; without a token configured
+// the middleware passes everything through.
+func TestRequireToken(t *testing.T) {
+	dir := t.TempDir()
+	srv := New(dir, nil, false, "gn-01", 30*time.Second)
+	srv.Token = "s3cret-token"
+	ts := httptest.NewServer(RequireToken(srv.Token, srv.Handler()))
+	t.Cleanup(ts.Close)
+	get := func(path, token string) int {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := get("/api/v1/health", ""); code != 200 {
+		t.Errorf("health without token: %d, want 200 (probe exemption)", code)
+	}
+	if code := get("/api/v1/openapi.yaml", ""); code != 200 {
+		t.Errorf("openapi.yaml without token: %d, want 200 (public spec)", code)
+	}
+	if code := get("/api/v1/version", ""); code != 401 {
+		t.Errorf("version without token: %d, want 401", code)
+	}
+	if code := get("/api/v1/version", "wrong"); code != 401 {
+		t.Errorf("version with wrong token: %d, want 401", code)
+	}
+	if code := get("/api/v1/version", "s3cret-token"); code != 200 {
+		t.Errorf("version with right token: %d, want 200", code)
+	}
+	if code := get("/api/v1/uplink/status", "s3cret-token"); code != 200 {
+		t.Errorf("uplink/status with right token: %d, want 200", code)
+	}
+	// No token configured: everything passes through.
+	open := New(dir, nil, false, "gn-01", 30*time.Second)
+	ts2 := httptest.NewServer(RequireToken(open.Token, open.Handler()))
+	t.Cleanup(ts2.Close)
+	resp, err := http.Get(ts2.URL + "/api/v1/version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Errorf("version with no token configured: %d, want 200", resp.StatusCode)
+	}
 }
 
 func TestHealthAndInventory(t *testing.T) {
@@ -299,7 +413,7 @@ func TestOpenAPI(t *testing.T) {
 	if _, err := body.ReadFrom(resp.Body); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"/api/v1/version", "/api/v1/health", "/api/v1/uplink/failover", "/api/v1/dtn/flush", "/api/v1/controller/inventory", "/api/v1/ha/status", "x-ngpfi-deferred"} {
+	for _, want := range []string{"/api/v1/version", "/api/v1/health", "/api/v1/uplink/failover", "/api/v1/dtn/flush", "/api/v1/controller/inventory", "/api/v1/ha/status", "/api/v1/services", "/api/v1/logs", "/api/v1/doctor", "bearerAuth"} {
 		if !strings.Contains(body.String(), want) {
 			t.Errorf("openapi.yaml missing %q", want)
 		}

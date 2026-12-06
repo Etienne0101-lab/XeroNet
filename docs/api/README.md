@@ -1,8 +1,12 @@
 # API — NGP-FI CLI daemon + web UI
 
-> **Status: Phase 5: implemented.** The daemon, REST API, and web
+> **Status: Phase 6: implemented.** The daemon, REST API, and web
 > UI below are built and tested. The services/logs/doctor rows are
-> deferred to Phase 6 (404, not stubs); token auth is Phase 6.
+> read-only and live (ADR-032); `POST /api/v1/services/{name}/start|stop`
+> stay CLI-only and answer 404. Token auth is built (ADR-031):
+> with `NGPFI_API_TOKEN` set, every endpoint except
+> `GET /api/v1/health` and `GET /api/v1/openapi.yaml` requires
+> `Authorization: Bearer <token>` (401 otherwise).
 
 ## Principles
 
@@ -32,11 +36,11 @@
 | GET | `/api/v1/controller/inventory` | `ngpfi controller inventory` | Implemented (Phase 5) |
 | GET | `/api/v1/ha/status` | `ha-state.json` | Implemented (Phase 5) |
 | GET | `/api/v1/openapi.yaml` | — | Implemented (Phase 5) |
-| GET | `/api/v1/services` | `ngpfi services list` | Deferred (Phase 6) — 404 |
-| POST | `/api/v1/services/{name}/start` | `ngpfi services start` | Deferred (Phase 6) — 404 |
-| POST | `/api/v1/services/{name}/stop` | `ngpfi services stop` | Deferred (Phase 6) — 404 |
-| GET | `/api/v1/logs?layer=L4` | `ngpfi logs` | Deferred (Phase 6) — 404 |
-| GET | `/api/v1/doctor` | `ngpfi doctor` | Deferred (Phase 6) — 404 |
+| GET | `/api/v1/services` | `ngpfi services list` | Implemented (Phase 6, read-only — ADR-032) |
+| POST | `/api/v1/services/{name}/start` | `ngpfi services start` | CLI-only — 404 (ADR-032) |
+| POST | `/api/v1/services/{name}/stop` | `ngpfi services stop` | CLI-only — 404 (ADR-032) |
+| GET | `/api/v1/logs?layer=L4` | `ngpfi logs` | Implemented (Phase 6, read-only — ADR-032) |
+| GET | `/api/v1/doctor` | `ngpfi doctor` | Implemented (Phase 6, read-only — ADR-032) |
 | GET | `/metrics` | Prometheus exposition format — **live since Phase 4** (daemon, loopback, default `127.0.0.1:9100`; DTN queue depth + oldest age + enqueued/flushed counters). Phase 5 adds the §4 `ngpfi_*` series on the same endpoint (see `docs/architecture.md`). | Implemented |
 
 The web UI is served at `/` (static SPA, embedded in the binary,

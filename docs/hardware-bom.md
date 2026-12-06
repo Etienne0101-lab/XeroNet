@@ -1,9 +1,11 @@
 # Hardware BOM — NGP-FI
 
-> **Status: Phase 0 scope stub.** Prices are the spec's estimates
+> **Status: Phase 6 verified.** Prices are the spec's estimates
 > (NGP-FI-WP-001 §6/§18/§20), not live quotes. Verify pricing and
 > availability before ordering; sourcing notes land with the phase that
-> installs each role.
+> installs each role. No hardware was purchased or validated in
+> Phase 6 — every price below is still an estimate, stated honestly
+> as one.
 
 ## Edge Node (EN) — ~$50–100 (used phone)
 

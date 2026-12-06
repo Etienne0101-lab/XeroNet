@@ -8,7 +8,8 @@
 // transitions to ngpfi.log (layer l6-controller), and — only when the
 // firing set changes — POSTs the alerts.json content to the opt-in
 // NGPFI_ALERT_WEBHOOK (5 s timeout, best-effort, never fatal, no
-// retries, no auth headers in Phase 5).
+// retries; NGPFI_ALERT_WEBHOOK_TOKEN, when set, is sent as a Bearer
+// header — Phase 6, ADR-033).
 package daemon
 
 import (
@@ -198,9 +199,11 @@ type haFile struct {
 }
 
 // postWebhook POSTs the alerts.json content to the opt-in webhook
-// (best-effort, 5 s timeout, no retries, no auth headers in Phase 5).
-// A webhook URL with a secret token in it is an operator choice —
-// the URL is never logged.
+// (best-effort, 5 s timeout, no retries, never fatal). When
+// NGPFI_ALERT_WEBHOOK_TOKEN is set it is sent as an Authorization:
+// Bearer header (Phase 6, ADR-033); the token value and the URL are
+// never logged. A webhook URL with a secret token in it remains an
+// operator choice — the URL is never logged either.
 func (l *controllerLoop) postWebhook(url, stateDir string, lg *log.Logger) {
 	data, err := os.ReadFile(filepath.Join(stateDir, "alerts.json"))
 	if err != nil {
@@ -215,6 +218,9 @@ func (l *controllerLoop) postWebhook(url, stateDir string, lg *log.Logger) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tok := os.Getenv("NGPFI_ALERT_WEBHOOK_TOKEN"); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 	resp, err := l.client.Do(req)
 	if err != nil {
 		lg.Printf("WARNING: alert webhook POST failed: %v", err)

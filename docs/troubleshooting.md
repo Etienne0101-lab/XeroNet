@@ -1,15 +1,15 @@
 # Troubleshooting — NGP-FI
 
-> **Status: Phase 5.** Entries cover what exists today (build,
+> **Status: Phase 6.** Entries cover what exists today (build,
 > validate, render, doctor, sim, daemon, optimizer, mesh + overlay,
 > HA promotion, DTN + deadmesh, controller plane, API + UI,
-> dashboards, alerts). The table grows as Phase 6 lands; entries for
-> unbuilt features are marked with their phase rather than written
-> as if they worked.
+> dashboards, alerts, token auth, release signing). Entries for
+> unbuilt features are marked as such rather than written as if
+> they worked.
 
 | # | Symptom | Diagnosis | Fix |
 |---|---|---|---|
-| 1 | `make build` fails: `go: command not found` | No Go toolchain on PATH | Install Go 1.23+ (see README) or `GO=/path/to/go make build` |
+| 1 | `make build` fails: `go: command not found` | No Go toolchain on PATH | Install Go 1.27.4 (see README) or `GO=/path/to/go make build` |
 | 2 | `go: cannot find main module` | Ran make outside the repo root | `cd` to the repo root (where `go.mod` lives) |
 | 3 | `make test` fails on `vendor/` mismatch | `go.mod`/`go.sum` changed without re-vendoring | Run `go mod vendor` and commit the result |
 | 4 | `ngpfi validate` reports `unknown key` | Config has a key not in the schema | Remove/rename the key; check `config/schema/ngpfi.schema.json` |
@@ -54,7 +54,11 @@
 | 43 | Grafana dashboard panels are empty | Datasource, scrape target, or metric name is wrong | Check three things in order: (1) the Grafana datasource UID is `ngpfi-prom` (the rendered provisioning file sets it — a hand-made datasource with another UID leaves the panels empty); (2) the scrape target is `up` (`up{job="ngpfi-gateway"}` in Prometheus — a down target means the gateway daemon is not reachable on `<mgmt-ip>:9100`, see entry 42); (3) the metric names against `docs/architecture.md` §4 — `ngpfi_dtn_queue_depth` never existed (the gauge is `dtn_queue_depth`), and `ngpfi_ha_master` is omitted entirely when no `ha-state.json` exists, so the HA panel is empty on a single-gateway deployment by design |
 | 44 | Alerts not firing (in-daemon) | The alert-rules file is not loaded, or `alerts.json` does not exist yet | For the Prometheus path: run `promtool check rules /etc/prometheus/rules.d/ngpfi.yml` and confirm Prometheus loaded the file (a bad expr fails the load silently in the UI). For the in-daemon path: `alerts.json` only exists after the controller loop has run once (`ngpfi daemon --controller`); a missing file means the loop has not ticked, not that no alert fired. `GatewayDown` never appears in `alerts.json` — it is Prometheus-only by design (see the runbook) |
 | 45 | keepalived not promoting (BACKUP stays BACKUP after MASTER loss) | Config, multicast, or notify problem — in that order | (1) `keepalived -t -f /etc/keepalived/keepalived.conf` — a config error stops the daemon from starting. (2) The VRRP multicast nftables rule: `ip protocol 112 accept` on the mesh interface must be present, or adverts never arrive. (3) `ha-state.json` freshness in the state dir — a stale file means `ngpfi-ha-notify` never ran, so check the `notify_master`/`notify_backup` lines in the rendered conf point at `/usr/local/bin/ngpfi-ha-notify`. (4) In this sandbox, real keepalived cannot prove promotion at all (multicast sendto blocked, no raw sockets, no CAP_NET_ADMIN) — the gate rests on the sim measurement + `keepalived -t`, per ADR-025 |
-| 46 | `ngpfi health` shows `unreachable` for a mesh node | No mesh evidence for that node | Expected without an agent protocol (Phase 6): the controller only knows a remote node from mesh peers. If the node is up but unreachable, check the mesh itself (`ngpfi mesh peers` on an MBN) — a node absent from the peer table is `unreachable`, not `stale`, by design (ADR-029) |
+| 46 | `ngpfi health` shows `unreachable` for a mesh node | No mesh evidence for that node | Expected: no agent protocol exists — the controller only knows a remote node from mesh peers. If the node is up but unreachable, check the mesh itself (`ngpfi mesh peers` on an MBN) — a node absent from the peer table is `unreachable`, not `stale`, by design (ADR-029) |
+| 47 | API returns `401 unauthorized` on every endpoint except `/api/v1/health` | `NGPFI_API_TOKEN` is set on the daemon and the request carries no (or a wrong) `Authorization: Bearer <token>` header | Send the token: `curl -H "Authorization: Bearer $NGPFI_API_TOKEN" http://127.0.0.1:9100/api/v1/uplink/status`. The web UI reads the token from `localStorage` — set it there once. The token is never logged, so a lost token means restarting the daemon with a new one. `GET /api/v1/health` and `GET /api/v1/openapi.yaml` are exempt by design (liveness + public spec) |
+| 48 | `POST /api/v1/services/<name>/start` returns 404 | Service mutations are CLI-only by design | Use `ngpfi services start <name>` on the node (ADR-032). The API exposes services read-only (`GET /api/v1/services`); there is no remote-execution endpoint and none is planned |
+| 49 | `make release-sign` exits 2: `no GPG_KEYID set` | No releaser key is configured — signing is never faked and no key is generated for you | Run the one-liner with your own key: `GPG_KEYID=<your key id> GNUPGHOME=<your gnupg home> make release-sign`. Until then the artifacts are checksummed but unsigned (`SHA256SUMS` verifies integrity, not authorship) — see `SIGNING.md` |
+| 50 | Release tarball installs but `./ngpfi version` reports the wrong version (e.g. `0.7.0-phase6-dev`) | The binary was built from a dev tree (`make build`) instead of the release target | Rebuild from the release target (`make release`), which stamps the version with `-ldflags`; or use the shipped tarball (`dist/ngpfi-0.7.0-phase6-linux-amd64.tar.gz`). `tests/integration/fresh-install.sh` asserts the released binary reports `0.7.0-phase6` |
 
 ## General approach
 

@@ -143,17 +143,25 @@ def main():
     echo_done = threading.Event()
     link_closed = threading.Event()
     link_obj = {"link": None, "sent_at": None, "payload": None}
-    # Last time the responder received a link packet. The responder
-    # must stay alive for the initiator's retries: the LoRa link
-    # drops ~5% of frames, so the first echo is sometimes lost (or
-    # the initiator's link closes before it arrives), and the
-    # initiator retries on a ~30-35 s cycle. The old 10 s exit timer
-    # (started on the first echo) killed the responder before a
-    # retry could reach it, so attempts 3-5 were doomed — observed
-    # 2026-12-06 run 2: responder echoed once and exited, the
-    # initiator's retries found no peer. Now the responder exits
-    # only after 75 s with no link packet (longer than one retry
-    # cycle), so a retry always finds a live peer that re-echoes.
+    # Last time the responder received a link packet (or a link was
+    # established — a new link means the initiator is still actively
+    # retrying). The responder must stay alive for the initiator's
+    # retries: the LoRa link drops ~5% of frames, so the first echo
+    # is sometimes lost (or the initiator's link closes before it
+    # arrives), and the initiator retries on a cycle of up to 150 s
+    # (60 s link wait + 90 s echo wait). ADR-030 set this quiet
+    # period to 75 s, which was shorter than ONE failed retry cycle:
+    # on a dropped handshake/echo packet the initiator waits the
+    # full 90 s echo wait while the responder's clock fires at 75 s,
+    # the responder exits, the hub tears the pair down, the
+    # initiator's link closes, and attempts 3-5 find no peer —
+    # observed twice in Gate G6 (2026-12-06). ADR-038: the quiet
+    # period is 240 s (longer than a full failed cycle, still inside
+    # the 300 s deadline), refreshed on every link establishment as
+    # well as every packet, so a retry always finds a live peer that
+    # re-echoes. The orchestrator reaps the responder once the
+    # initiator finishes, so the linger costs nothing on the success
+    # path.
     last_packet_at = {"t": 0.0}
 
     def on_announce(destination_hash, announced_identity, app_data):
@@ -199,6 +207,11 @@ def main():
         link.set_packet_callback(on_link_packet)
         link_done.set()
         link_closed.clear()
+        # A new link means the peer is still actively retrying: it
+        # refreshes the responder's quiet clock (ADR-038), so the
+        # responder does not exit mid-retry while a link is being
+        # (re-)established.
+        last_packet_at["t"] = time.time()
         # The link destination IS a peer even if its announce never
         # arrived (frames are dropped to loss on the LoRa link: this
         # run dropped 3 of 15, and the initiator linked without ever
@@ -261,14 +274,18 @@ def main():
 
         if args.role == "responder":
             # Wait until we echoed AND the link has been quiet for
-            # 75 s (longer than one initiator retry cycle, ~35 s):
-            # the initiator is done (it exits on echo receipt) or
-            # gone (deadline). Exiting earlier would kill our
-            # PipeInterface endpoint before a retried echo is
-            # forwarded — and the initiator's retries would find no
-            # peer. The overall deadline is the backstop.
+            # 240 s (ADR-038; was 75 s under ADR-030): longer than
+            # one full failed initiator retry cycle (60 s link wait
+            # + 90 s echo wait), so the initiator is done (it exits
+            # on echo receipt) or gone (deadline) before we leave.
+            # Exiting earlier would kill our PipeInterface endpoint
+            # before a retried echo is forwarded — and the
+            # initiator's retries would find no peer. The overall
+            # deadline is the backstop, and the orchestrator reaps
+            # us once the initiator finishes, so the linger costs
+            # nothing on the success path.
             while time.time() < deadline and not stop.is_set():
-                if result["echo"] and time.time() - last_packet_at["t"] > 75:
+                if result["echo"] and time.time() - last_packet_at["t"] > 240:
                     break
                 time.sleep(0.5)
             save_result()

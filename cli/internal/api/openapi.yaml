@@ -2,15 +2,19 @@ openapi: 3.1.0
 info:
   title: NGP-FI REST API
   description: |
-    Phase 5 REST API served by the NGP-FI daemon on the same address as
+    Phase 6 REST API served by the NGP-FI daemon on the same address as
     /metrics (default 127.0.0.1:9100). Every endpoint returns the frozen
     envelope {"status": "ok"|"degraded"|"error", "data": {...},
     "message": "..."}; the exit-code to HTTP mapping is 0 -> 200,
-    2 -> 422, 3 -> 412, 4 -> 200 + "status": "degraded". No auth in
-    Phase 5: loopback by default, MGMT VLAN only behind the nftables
-    allow rule otherwise (ADR-024). The four deferred rows are listed
-    under x-ngpfi-deferred — they return 404, they are not implemented.
-  version: 0.6.0-phase5
+    2 -> 422, 3 -> 412, 4 -> 200 + "status": "degraded". Auth
+    (ADR-031): when the daemon runs with NGPFI_API_TOKEN, every
+    endpoint except GET /api/v1/health and GET /api/v1/openapi.yaml
+    requires Authorization: Bearer <token> (401 otherwise); without a
+    token the API is loopback-only by default, MGMT VLAN only behind
+    the nftables allow rule otherwise (ADR-024). The services/logs/
+    doctor rows are read-only in Phase 6 (ADR-032); service start/stop
+    mutations stay CLI-only and answer 404.
+  version: 0.7.0-phase6
 servers:
   - url: http://127.0.0.1:9100
     description: Daemon HTTP server (metrics + API + UI)
@@ -96,7 +100,7 @@ paths:
       summary: Flush queued DTN bundles now (SinkTransport; stops at first transport error)
       responses:
         '200':
-          description: Flushed; data is {"flushed": n, "ids": [...]}
+          description: 'Flushed; data is {"flushed": n, "ids": [...]}'
           content:
             application/json:
               schema:
@@ -155,7 +159,67 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Envelope'
+  /api/v1/services:
+    get:
+      summary: Configured services (same data as `ngpfi services list --json`)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK (status degraded when no deployment config is loaded)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+  /api/v1/services/{name}/start:
+    post:
+      summary: NOT SERVED — service start is CLI-only (ngpfi services start)
+      responses:
+        '404':
+          description: Read-only API by design (ADR-032)
+  /api/v1/services/{name}/stop:
+    post:
+      summary: NOT SERVED — service stop is CLI-only (ngpfi services stop)
+      responses:
+        '404':
+          description: Read-only API by design (ADR-032)
+  /api/v1/logs:
+    get:
+      summary: Last 50 lines of ngpfi.log, optional ?layer= filter (same tail as `ngpfi logs`)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: layer
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK (status degraded when no log file exists yet)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+  /api/v1/doctor:
+    get:
+      summary: Full doctor report (same checks as `ngpfi doctor`)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK (status degraded when warnings only)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+        '412':
+          description: Doctor found failing checks
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: NGPFI_API_TOKEN on the daemon; required unless the daemon runs without a token (loopback-only then)
   schemas:
     Envelope:
       type: object
@@ -169,9 +233,3 @@ components:
           description: Endpoint-specific payload (see the handler code for the exact shape)
         message:
           type: string
-x-ngpfi-deferred:
-  - GET /api/v1/services
-  - POST /api/v1/services/{name}/start
-  - POST /api/v1/services/{name}/stop
-  - GET /api/v1/logs
-  - GET /api/v1/doctor

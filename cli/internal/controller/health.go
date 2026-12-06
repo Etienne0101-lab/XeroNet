@@ -162,7 +162,7 @@ func Aggregate(stateDir string, cfg *config.Config, localID string, probeInterva
 			nh.LastSeen = &ls
 		default:
 			nh.State = "unreachable"
-			nh.Detail = "no mesh evidence (no agent protocol — Phase 6)"
+			nh.Detail = "no mesh evidence (no agent protocol built)"
 			rep.Overall = "degraded"
 		}
 		rep.Nodes = append(rep.Nodes, nh)

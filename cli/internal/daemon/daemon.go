@@ -81,6 +81,8 @@ type Config struct {
 	// Phase 5 (ADR-023/029).
 	Controller bool   // enable the controller loop (inventory, health aggregation, alerting) + inventory/HA API endpoints
 	NodeID     string // this host's node id (NGPFI_NODE_ID / --node-id); "" = unknown — health attributes probe-state to the single gateway, if any
+	// Phase 6 (ADR-031).
+	APIToken string // "" = no token auth (loopback-only binding is the protection); set from NGPFI_API_TOKEN by cmdDaemon. Never logged.
 }
 
 // services is the Phase 4 service set the daemon owns: the DTN store +
@@ -600,7 +602,24 @@ func startHTTPServer(cfg Config, lg *log.Logger, svc *services, depCfg *config.C
 		probeInterval = 30 * time.Second
 	}
 	apiSrv := api.New(cfg.StateDir, depCfg, cfg.Controller, cfg.NodeID, probeInterval)
-	mux.Handle("/api/v1/", apiSrv.Handler())
+	apiSrv.Token = cfg.APIToken
+	// Phase 6 (ADR-031): the api-auth marker records whether a token
+	// is configured — the VALUE is never written anywhere. Doctor
+	// reads this file (security.api-auth) to warn on a non-loopback
+	// bind without a token.
+	authMarker := "none"
+	if cfg.APIToken != "" {
+		authMarker = "token"
+	}
+	if err := os.WriteFile(filepath.Join(cfg.StateDir, "api-auth"), []byte(authMarker+"\n"), 0o644); err != nil {
+		lg.Printf("WARNING: cannot write api-auth: %v", err)
+	}
+	if cfg.APIToken != "" {
+		lg.Printf("API token auth enabled (token from NGPFI_API_TOKEN; value never logged)")
+	} else {
+		lg.Printf("API token auth not configured — loopback-only binding is the protection; set NGPFI_API_TOKEN before binding a non-loopback address")
+	}
+	mux.Handle("/api/v1/", api.RequireToken(cfg.APIToken, apiSrv.Handler()))
 	mux.Handle("/", webui.Handler())
 	srv := &http.Server{Handler: mux}
 	go func() {

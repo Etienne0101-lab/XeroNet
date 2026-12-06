@@ -528,3 +528,81 @@ func TestDaemonPicksUpManualOverride(t *testing.T) {
 		t.Fatalf("daemon should have picked up the manual override to P3: %+v", ps)
 	}
 }
+
+// Phase 6 (ADR-031): the daemon's HTTP server enforces the API token
+// end to end — /api/v1/version needs Bearer <token>, /api/v1/health
+// stays open as a probe, and the api-auth marker records "token"
+// (never the value).
+func TestDaemonAPITokenAuth(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := testConfig(t, dir, gwConfig)
+	p := &scriptedProber{script: map[failover.Tier][]bool{
+		failover.P1: {true}, failover.P2: {true}, failover.P3: {true}, failover.P4: {true},
+	}}
+	rt := &routing.ModelDriver{StateDir: dir}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			StateDir: dir, ConfigPath: cfgPath,
+			ProbeInterval: 10 * time.Millisecond,
+			Prober:        p, Routing: rt, MaxCycles: 1000,
+			Logger:         log.New(io.Discard, "", 0),
+			MetricsAddr:    "127.0.0.1:0",
+			DeadmeshListen: "127.0.0.1:0",
+			APIToken:       "test-token-123",
+		})
+	}()
+	// Wait for the HTTP server (metrics-addr + api-auth markers).
+	addr := ""
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if raw, err := os.ReadFile(filepath.Join(dir, "metrics-addr")); err == nil {
+			addr = strings.TrimSpace(string(raw))
+		}
+		if addr != "" {
+			if raw, err := os.ReadFile(filepath.Join(dir, "api-auth")); err == nil && strings.TrimSpace(string(raw)) == "token" {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("timed out waiting for metrics-addr/api-auth (addr=%q)", addr)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	get := func(path, token string) int {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+addr+path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := get("/api/v1/version", ""); code != 401 {
+		t.Errorf("version without token: %d, want 401", code)
+	}
+	if code := get("/api/v1/version", "wrong"); code != 401 {
+		t.Errorf("version with wrong token: %d, want 401", code)
+	}
+	if code := get("/api/v1/version", "test-token-123"); code != 200 {
+		t.Errorf("version with right token: %d, want 200", code)
+	}
+	if code := get("/api/v1/health", ""); code != 200 {
+		t.Errorf("health without token: %d, want 200 (probe exemption)", code)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("daemon Run returned error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("daemon did not exit after cancel")
+	}
+}

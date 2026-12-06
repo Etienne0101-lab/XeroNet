@@ -1,9 +1,10 @@
 # Operations Runbook — NGP-FI
 
-> **Status: Phase 5.** The failover daemon, optimizer, DTN queue +
+> **Status: Phase 6.** The failover daemon, optimizer, DTN queue +
 > deadmesh, gateway HA, and controller plane procedures below are
-> built. The deferred API rows (services, logs, doctor) and token
-> auth land in Phase 6.
+> built. The services/logs/doctor API rows are read-only and live
+> (ADR-032); token auth is built (ADR-031); the alert webhook
+> accepts a bearer token (ADR-033).
 
 ## Uplink failover daemon (built, Phase 2)
 
@@ -95,7 +96,8 @@
   proof of real multicast election, real VIP takeover on an
   interface, real `notify_*` execution under keepalived, or
   keepalived's behaviour under packet loss — those need real
-  hardware (Phase 6).
+  hardware, and Phase 6 did no real-hardware work: validation is
+  outstanding (see "Remaining validation" in the final report).
 
 ## Controller plane (built, Phase 5 — ADR-023/026/029)
 
@@ -103,7 +105,8 @@
   `GET /api/v1/alerts` (or the web UI Alerts section), and the
   Grafana "NGP-FI uplink state" dashboard. A degraded overall with
   a remote node `unreachable` means no mesh evidence for that node
-  — expected without an agent protocol (Phase 6), not a failure.
+  — expected, not a failure: no agent protocol exists, and the
+  controller only knows a remote node from mesh peers (ADR-029).
 - Alert triage — what each alert means, what to check first, when
   it clears:
   - `GatewayDown` (critical, Prometheus-only): the controller's
@@ -149,7 +152,11 @@
 - Optimizer portal procedure: see "NYC Wi-Fi optimizer" above.
 - Webhook (optional): set `NGPFI_ALERT_WEBHOOK=<url>` on the
   controller daemon; it POSTs `alerts.json` only when the firing
-  set changes. No auth headers in Phase 5; no retries.
+  set changes. Authentication: set `NGPFI_ALERT_WEBHOOK_TOKEN`
+  and it is sent as an `Authorization: Bearer <token>` header
+  (ADR-033); the token value and the URL are never logged. No
+  retries. Do not put a secret token in the webhook URL itself —
+  use the header.
 
 ## Battery swelling response (Phase 1)
 

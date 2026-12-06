@@ -150,3 +150,34 @@ func TestControllerLoopWebhookOnChange(t *testing.T) {
 		t.Errorf("webhook posts after an unchanged tick = %d, want 1", len(posts))
 	}
 }
+
+// Phase 6 (ADR-033): NGPFI_ALERT_WEBHOOK_TOKEN is sent as an
+// Authorization: Bearer header on webhook POSTs; without it, no
+// Authorization header is sent at all (never an empty one).
+func TestControllerLoopWebhookBearerToken(t *testing.T) {
+	dir := t.TempDir()
+	lg := testLogger()
+	var authHeaders []string
+	var posts [][]byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		body, _ := io.ReadAll(r.Body)
+		posts = append(posts, body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	t.Setenv("NGPFI_ALERT_WEBHOOK", srv.URL)
+	t.Setenv("NGPFI_ALERT_WEBHOOK_TOKEN", "webhook-secret")
+	loop := newControllerLoop()
+	cfg := Config{StateDir: dir}
+	writeProbeState(t, dir, "P4", map[string]string{"P1": "down", "P2": "down", "P3": "down", "P4": "down"})
+	loop.firstSeen["UplinkTierDown"] = time.Now().UTC().Add(-2 * time.Minute)
+	loop.firstSeen["AllUplinksDown"] = time.Now().UTC().Add(-2 * time.Minute)
+	loop.tick(cfg, lg, nil)
+	if len(posts) != 1 {
+		t.Fatalf("webhook posts = %d, want 1", len(posts))
+	}
+	if len(authHeaders) != 1 || authHeaders[0] != "Bearer webhook-secret" {
+		t.Fatalf("webhook Authorization = %v, want [Bearer webhook-secret]", authHeaders)
+	}
+}

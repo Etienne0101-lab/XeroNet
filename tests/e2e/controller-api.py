@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""NGP-FI e2e test: controller API + web UI smoke (Phase 5).
+"""NGP-FI e2e test: controller API + web UI smoke (Phase 6).
 
 Starts the real daemon (--controller, sim prober/routing, ephemeral
 metrics port) against the nyc-wifi-gateway config, then GETs every
-Phase 5 endpoint of §3 and asserts envelope shape + 200 (or the
-documented degraded/412 shape); POSTs /api/v1/uplink/failover
-{"tier":"p2"} and asserts failover-state.json says P2; GET / returns
-index.html containing the five section ids; GET /static/app.js
-returns JS that references /api/v1/health. Asserts the four deferred
-endpoints return 404 (not a stub 200) — a deferred endpoint must be
-absent, not fake.
+endpoint of §3 and asserts envelope shape + 200 (or the documented
+degraded/412 shape); POSTs /api/v1/uplink/failover {"tier":"p2"} and
+asserts failover-state.json says P2; GET / returns index.html
+containing the five section ids; GET /static/app.js returns JS that
+references /api/v1/health. Phase 6 (ADR-032): the services/logs/
+doctor rows are implemented read-only — only the service start/stop
+mutations stay 404 (CLI-only by design).
 
 Usage: python3 tests/e2e/controller-api.py [--root REPO]
 Exit 0: all checks pass. Exit 1: a check failed (named).
@@ -27,7 +27,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 
 def main():
-    ap = argparse.ArgumentParser(description="NGP-FI controller API + UI smoke (Phase 5)")
+    ap = argparse.ArgumentParser(description="NGP-FI controller API + UI smoke (Phase 6)")
     ap.add_argument("--root", default=None)
     args = ap.parse_args()
     root = args.root or ROOT
@@ -51,6 +51,9 @@ def main():
             ("/api/v1/deadmesh/status", None, {"active"}),
             ("/api/v1/alerts", None, {"firing"}),
             ("/api/v1/ha/status", None, {"state"}),
+            ("/api/v1/services", "ok", {"services"}),
+            ("/api/v1/logs", None, {"lines"}),
+            ("/api/v1/doctor", None, {"checks"}),
             ("/api/v1/openapi.yaml", None, None),  # YAML, not an envelope
         ]
         for path, want_status, want_keys in gets:
@@ -59,7 +62,7 @@ def main():
                 with urllib.request.urlopen(url, timeout=5) as r:
                     body = r.read().decode()
                 check("GET /api/v1/openapi.yaml returns 200 + the spec",
-                      r.status == 200 and "/api/v1/health" in body and "x-ngpfi-deferred" in body)
+                      r.status == 200 and "/api/v1/health" in body and "bearerAuth" in body)
                 continue
             code, env_body = env.api_get(path)
             check(f"GET {path} returns 200", code == 200, f"HTTP {code}")
@@ -105,15 +108,15 @@ def main():
         check("GET /static/app.js returns JS referencing /api/v1/health",
               r.status == 200 and "/api/v1/health" in js)
 
-        # --- deferred endpoints return 404 (absent, not fake) ---
-        for path in ("/api/v1/services", "/api/v1/logs", "/api/v1/doctor"):
-            code, body = env.api_get(path)
-            check(f"GET {path} returns 404 (deferred to Phase 6)", code == 404, f"HTTP {code}")
-            check(f"GET {path} 404 carries the envelope", body.get("status") == "error")
+        # --- Phase 6 (ADR-032): service mutations stay CLI-only ---
+        # POST start answers 404 with the envelope, never a stub 200.
+        code, body = env.api_post("/api/v1/services/homedroid/start", {})
+        check("POST /api/v1/services/<name>/start returns 404 (CLI-only)", code == 404, f"HTTP {code}")
+        check("POST services start 404 carries the envelope", body.get("status") == "error")
 
-        print("\nCONTROLLER API PASS: all 12 Phase 5 endpoints answer with "
+        print("\nCONTROLLER API PASS: all 15 endpoints answer with "
               "the envelope; failover POST drives failover-state.json; "
-              "the UI serves index + app.js; deferred rows are 404.")
+              "the UI serves index + app.js; service mutations are 404.")
         return 0
     except CheckFailed as e:
         print(f"\nCONTROLLER API FAIL: {e}")

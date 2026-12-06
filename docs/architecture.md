@@ -1,13 +1,19 @@
 # Architecture — NGP-FI
 
-> **Status: Phase 5.** The failover daemon, health probes, policy
+> **Status: Phase 6.** The failover daemon, health probes, policy
 > routing drivers, the NYC Wi-Fi optimizer, the mesh/overlay, the
-> DTN/deadmesh daemons (Phase 4), and the controller plane (Phase 5)
-> are built (below). Nothing here claims the deferred API rows
-> (§3 of the Phase 5 brief — services, logs, doctor) work; they
-> return 404 until Phase 6. Nothing here claims a real-keepalived
-> proof: promotion is proven by the sim measurement on the rendered
-> `keepalived.conf` plus `keepalived -t` validation (ADR-025).
+> DTN/deadmesh daemons (Phase 4), the controller plane (Phase 5),
+> and the Phase 6 hardening (API token auth, read-only
+> services/logs/doctor rows, webhook bearer token, release signing)
+> are built (below). The services/logs/doctor rows are read-only in
+> Phase 6; only `POST /api/v1/services/{name}/start|stop` remain
+> 404 (CLI-only by design, ADR-032). Nothing here claims a
+> real-keepalived proof: promotion is proven by the sim measurement
+> on the rendered `keepalived.conf` plus `keepalived -t` validation
+> (ADR-025). No agent protocol exists — remote nodes without mesh
+> evidence report `unreachable`, never invented as healthy
+> (ADR-029); that was the design in Phase 5 and it is unchanged in
+> Phase 6.
 
 ## Layer model (binding, §3)
 
@@ -339,7 +345,7 @@ pair is the first two gateways in config order (O-5, ADR-025).
 Health aggregation (`ngpfi health`, `ngpfi controller health`)
 reads only what it can observe: local state files + mesh peers.
 A config node with no mesh evidence is `unreachable (no agent
-protocol — Phase 6)`, never invented as healthy; stale state (>3×
+protocol exists)`, never invented as healthy; stale state (>3×
 the probe interval) is `stale`; overall is `degraded` on P4, stale
 state, an unreachable node, a firing critical alert, or deadmesh
 active while the tier is not P4. `ngpfi health` reads state files
@@ -351,17 +357,22 @@ unprovisioned (no config and no state files at all).
 One address serves `/metrics` + `/api/v1/*` + `/` — the daemon's
 existing `net/http` server, loopback by default (`127.0.0.1:9100`),
 MGMT-VLAN bind behind the nftables rule for multi-node scrape.
-No token auth in Phase 5 (deferred to Phase 6); non-loopback binds
-are MGMT-VLAN-only, with loopback + SSH forward as the fallback.
+Token auth is built in Phase 6 (ADR-031): with `NGPFI_API_TOKEN`
+set, every endpoint except `GET /api/v1/health` and
+`GET /api/v1/openapi.yaml` requires `Authorization: Bearer
+<token>` (401 otherwise); without a token the API is loopback-only
+by default. Non-loopback binds are MGMT-VLAN-only, with loopback +
+SSH forward as the fallback.
 All endpoints return the frozen envelope
 `{"status": "ok"|"degraded"|"error", "data": {...}, "message": "..."}`;
 exit-code → HTTP: 0→200, 2→422, 3→412, 4→200 + degraded. The static
 SPA (`cli/internal/webui`, embedded via `go:embed`, no Node/build
 step) polls the API every 5 s and has five sections (Uplink /
-Optimizer / DTN / Deadmesh / Alerts). Deferred endpoints —
-`GET /api/v1/services`, `POST /api/v1/services/{name}/start|stop`,
-`GET /api/v1/logs`, `GET /api/v1/doctor` — return 404 with the
-envelope, not stubs. `docs/api/openapi.yaml` is the hand-written
+Optimizer / DTN / Deadmesh / Alerts). The services/logs/doctor
+rows are read-only in Phase 6 (ADR-032): `GET /api/v1/services`,
+`GET /api/v1/logs`, `GET /api/v1/doctor` return live data;
+`POST /api/v1/services/{name}/start|stop` return 404 — service
+mutations stay CLI-only. `docs/api/openapi.yaml` is the hand-written
 minimal OpenAPI 3.1 spec, pinned byte-identical to the handler spec
 by test.
 
@@ -456,6 +467,56 @@ sendto blocked with EPERM, raw sockets unavailable, VIP
 assignment needs CAP_NET_ADMIN) — never write "verified against
 real keepalived" for a sandbox run.
 
+## Phase 6 — what was built
+
+### API token auth (ADR-031)
+
+`NGPFI_API_TOKEN` on the daemon process enables bearer auth on the
+API: every endpoint except `GET /api/v1/health` (liveness) and
+`GET /api/v1/openapi.yaml` (public spec) requires
+`Authorization: Bearer <token>` and answers 401 otherwise
+(constant-time compare; the token is never logged or rendered).
+Without a token the API is loopback-only by default; a non-loopback
+bind without a token logs a warning at startup. The web UI sends
+the token from `localStorage` when present (it never ships one).
+
+### Read-only services/logs/doctor rows (ADR-032)
+
+`GET /api/v1/services` (the same list `ngpfi services list`
+returns), `GET /api/v1/logs?layer=L4` (structured log lines from
+`ngpfi.log`), and `GET /api/v1/doctor` (the `ngpfi doctor` check
+matrix) are live, read-only endpoints. `POST
+/api/v1/services/{name}/start|stop` answer 404 — starting and
+stopping services is a privileged executor action that stays
+CLI-only (`ngpfi services start|stop`). No agent protocol was
+built: the API reports only what the daemon can observe locally.
+
+### Webhook bearer token (ADR-033)
+
+The optional alert webhook (`NGPFI_ALERT_WEBHOOK`) accepts
+`NGPFI_ALERT_WEBHOOK_TOKEN`, sent as an `Authorization: Bearer
+<token>` header on the change-only POST. The token value and the
+URL are never logged; a webhook URL that itself carries a secret
+token in the query string remains an operator error the code
+cannot fix — put the secret in the header, not the URL.
+
+### Release signing (ADR-035)
+
+`make release` produces checksummed amd64 + arm64 tarballs +
+`SHA256SUMS`; `make release-sign` signs them with the releaser's
+own GPG key (`GPG_KEYID` + `GNUPGHOME`, one line — see
+`SIGNING.md`). No key is generated, stored, or shipped by the
+repo. Without a key, `make release-sign` exits 2 and prints the
+releaser step; signing is never faked. Until a releaser signs,
+artifacts are checksummed-but-unsigned — the G6 gate reports
+PASS-except-signing, not a full PASS on the signed-release box.
+
+### Toolchain (ADR-034)
+
+Go 1.27.4 (the build/test/CI toolchain). Go 1.23.0 carried 45
+reachable stdlib vulnerabilities and 1.23.12 still carried 37
+fixed only in 1.24.9+; `govulncheck` is clean on 1.27.4.
+
 ## Phase map
 
 - Phase 0 (done): CLI, schema + validator, deterministic renderer,
@@ -476,4 +537,11 @@ real keepalived" for a sandbox run.
   `ngpfi_*` metrics, Grafana dashboards + Prometheus scrape design,
   alert rules (in-daemon + Prometheus), gateway HA as a rendered
   artifact, `install-controller.sh`, `ngpfi doctor` controller checks.
-- Phase 6: hardening, signed release, full doc verification.
+- Phase 6 (done): hardening — API token auth, read-only
+  services/logs/doctor API rows, webhook bearer token, release
+  signing flow, full doc verification against the built system,
+  `ngpfi doctor` full check matrix, fresh-install smoke test.
+  Release artifacts are checksummed; signing is the releaser's
+  one-line step (ADR-035). No agent protocol was built in any
+  phase; remote-node health still comes from mesh peers only
+  (ADR-029).

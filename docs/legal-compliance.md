@@ -1,8 +1,9 @@
 # Legal Compliance — NGP-FI
 
-> **Status: Phase 2.** This is a compliance checklist, not legal
+> **Status: Phase 6.** This is a compliance checklist, not legal
 > advice. Operators must verify jurisdiction-specific rules before
 > deployment and consult counsel where a filing or authorization is needed.
+> Content verified accurate against the built system in Phase 6.
 
 ## Resale
 
@@ -80,7 +81,11 @@ hysteresis (R4) still apply to the P1 tier as a whole.
 - DTN bundles are stored on the gateway queue directory; operators are
   responsible for retention and deletion per local law.
 
-## Startup banner
+## Jurisdiction checklist reminder
 
-The gateway prints a jurisdiction checklist reminder once at startup
-(Phase 1 installer). Until then, this document is the reminder.
+There is no printed startup banner. The gateway's rendered
+artifacts include a jurisdiction checklist reminder as
+`jurisdiction-note.txt`, installed under `/etc/ngpfi/` by
+`ngpfi apply` (Phase 1 installer). Read it — and this document —
+before serving anyone: resale authorization, spectrum rules, and
+the NYC Mesh / public Wi-Fi terms above.

@@ -84,8 +84,8 @@ func TestControllerChecksAbsentAreInfo(t *testing.T) {
 	// never Fail (a node that is not a controller must not fail).
 	dir := t.TempDir()
 	checks := RunControllerChecks(dir, 0, false)
-	if len(checks) != 5 {
-		t.Fatalf("controller checks = %d, want 5", len(checks))
+	if len(checks) != 6 {
+		t.Fatalf("controller checks = %d, want 6", len(checks))
 	}
 	for _, c := range checks {
 		if c.Severity != Info {
@@ -150,6 +150,54 @@ func TestControllerChecksInstalled(t *testing.T) {
 	for _, c := range checks {
 		if (c.Name == "controller.api" || c.Name == "controller.ha") && c.Severity != Info {
 			t.Errorf("%s = %+v, want info when absent", c.Name, c)
+		}
+	}
+}
+
+func TestControllerChecksAPIAuth(t *testing.T) {
+	// Phase 6 (ADR-031): security.api-auth reads <state-dir>/metrics-addr
+	// + <state-dir>/api-auth. Loopback binds pass without a token;
+	// a non-loopback bind without a token warns; with a token it passes.
+	// (0.0.0.0 stands in for a non-loopback bind — it means "all
+	// interfaces" and fails the health GET fast, unlike an unroutable
+	// MGMT IP which would eat the 2 s client timeout.)
+	cases := []struct {
+		name, addr, auth string
+		want             Severity
+	}{
+		{"loopback without token", "127.0.0.1:9100", "none", Pass},
+		{"all-interfaces without token", "0.0.0.0:9100", "none", Warn},
+		{"all-interfaces with token", "0.0.0.0:9100", "token", Pass},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "metrics-addr"), []byte(tc.addr+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "api-auth"), []byte(tc.auth+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var got *Check
+			for _, c := range RunControllerChecks(dir, 0, false) {
+				if c.Name == "security.api-auth" {
+					c := c
+					got = &c
+				}
+			}
+			if got == nil {
+				t.Fatal("security.api-auth check missing")
+			}
+			if got.Severity != tc.want {
+				t.Errorf("security.api-auth = %s (%s), want %s", got.Severity, got.Detail, tc.want)
+			}
+		})
+	}
+	// No files at all: Info, never Fail.
+	checks := RunControllerChecks(t.TempDir(), 0, false)
+	for _, c := range checks {
+		if c.Name == "security.api-auth" && c.Severity != Info {
+			t.Errorf("security.api-auth without files = %s, want info", c.Severity)
 		}
 	}
 }

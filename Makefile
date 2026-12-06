@@ -1,14 +1,16 @@
-# NGP-FI Makefile — Phase 5
-# Targets: build | test | vet | install | release | sim | e2e | chaos | soak | fixtures | doctor | clean
+# NGP-FI Makefile — Phase 6
+# Targets: build | test | vet | install | release | release-sign | sim | e2e | chaos | soak | fixtures | doctor | clean
 # Go toolchain: expects `go` on PATH, or set GO=/path/to/go (see README).
+# Pinned toolchain: Go 1.27.4 (ADR-034 — govulncheck clean; 1.23.0 had
+# 45 reachable stdlib vulns, 1.23.12 still had 37 fixed only in 1.24.9+).
 
 GO      ?= go
 BIN     ?= ngpfi
-VERSION ?= 0.6.0-phase5
+VERSION ?= 0.7.0-phase6
 LDFLAGS := -s -w -X ngpfi/cli/internal/version.Version=$(VERSION)
 GOFLAGS ?= -mod=vendor
 
-.PHONY: build test vet install release sim e2e chaos soak clean fixtures doctor
+.PHONY: build test vet install release release-sign sim e2e chaos soak clean fixtures doctor
 
 build:
 	$(GO) build $(GOFLAGS) -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BIN) ./cli/cmd/ngpfi
@@ -25,20 +27,44 @@ vet:
 install: build
 	install -m 0755 bin/$(BIN) /usr/local/bin/$(BIN)
 
-# Cross-compile release artifacts (amd64 + arm64) + checksums.
+# Cross-compile release artifacts (amd64 + arm64) + checksums + the
+# versioned installer bundle (installers/ + config + docs, so a fresh
+# host installs from the tarball alone — see SIGNING.md).
 # Signing: no signing key is generated or stored here. Release tarballs are
-# checksummed (SHA-256); GPG/cosign signing is a manual step by the releaser
-# holding the key (see docs/deployment-guide.md). Never commit a private key.
+# checksummed (SHA-256); `make release-sign` signs them with the
+# releaser's own GPG key (GPG_KEYID + GNUPGHOME), or prints the exact
+# one-line releaser step when no key is configured. Never commit a
+# private key.
 release: clean
 	mkdir -p dist
 	GOOS=linux GOARCH=amd64 $(GO) build $(GOFLAGS) -trimpath -ldflags "$(LDFLAGS)" -o dist/$(BIN)-linux-amd64 ./cli/cmd/ngpfi
 	GOOS=linux GOARCH=arm64 $(GO) build $(GOFLAGS) -trimpath -ldflags "$(LDFLAGS)" -o dist/$(BIN)-linux-arm64 ./cli/cmd/ngpfi
 	cp -r config dist/config
-	cp README.md LICENSE CHANGELOG.md DECISIONS.md dist/
-	tar -czf dist/$(BIN)-$(VERSION)-linux-amd64.tar.gz -C dist $(BIN)-linux-amd64 config README.md LICENSE CHANGELOG.md DECISIONS.md
-	tar -czf dist/$(BIN)-$(VERSION)-linux-arm64.tar.gz -C dist $(BIN)-linux-arm64 config README.md LICENSE CHANGELOG.md DECISIONS.md
+	cp -r installers dist/installers
+	cp README.md LICENSE CHANGELOG.md DECISIONS.md SIGNING.md dist/
+	tar -czf dist/$(BIN)-$(VERSION)-linux-amd64.tar.gz -C dist $(BIN)-linux-amd64 config installers README.md LICENSE CHANGELOG.md DECISIONS.md SIGNING.md
+	tar -czf dist/$(BIN)-$(VERSION)-linux-arm64.tar.gz -C dist $(BIN)-linux-arm64 config installers README.md LICENSE CHANGELOG.md DECISIONS.md SIGNING.md
 	cd dist && sha256sum $(BIN)-$(VERSION)-linux-*.tar.gz $(BIN)-linux-amd64 $(BIN)-linux-arm64 > SHA256SUMS
-	@echo "release artifacts in dist/ (unsigned — see Makefile note)"
+	@echo "release artifacts in dist/ (unsigned — run 'make release-sign' with GPG_KEYID, see SIGNING.md)"
+
+# Sign the release artifacts with the releaser's own GPG key.
+# Requires: GPG_KEYID (the key id / fingerprint) and a GNUPGHOME
+# holding the secret key (or gpg-agent). Signs SHA256SUMS and both
+# tarballs (detached .asc signatures, verifiable with
+# `gpg --verify`). With no GPG_KEYID set, prints the exact releaser
+# step and exits 2 — signing is never faked with a generated key.
+release-sign:
+	@if [ -z "$(GPG_KEYID)" ]; then \
+		echo "release-sign: no GPG_KEYID set."; \
+		echo "Releaser step (one line): GPG_KEYID=<your key id> GNUPGHOME=<your gnupg home> make release-sign"; \
+		echo "See SIGNING.md. Artifacts stay checksummed but unsigned."; \
+		exit 2; \
+	fi
+	@test -f dist/SHA256SUMS || (echo "release-sign: run 'make release' first (no dist/SHA256SUMS)"; exit 1)
+	gpg --batch --yes --detach-sign --armor --local-user "$(GPG_KEYID)" --output dist/SHA256SUMS.asc dist/SHA256SUMS
+	gpg --batch --yes --detach-sign --armor --local-user "$(GPG_KEYID)" --output dist/$(BIN)-$(VERSION)-linux-amd64.tar.gz.asc dist/$(BIN)-$(VERSION)-linux-amd64.tar.gz
+	gpg --batch --yes --detach-sign --armor --local-user "$(GPG_KEYID)" --output dist/$(BIN)-$(VERSION)-linux-arm64.tar.gz.asc dist/$(BIN)-$(VERSION)-linux-arm64.tar.gz
+	@echo "signed: dist/SHA256SUMS.asc + both tarball .asc signatures (key $(GPG_KEYID))"
 
 # Simulation harness self-tests (no radios, no Docker required).
 # The e2e test needs dnsmasq + dig + a built binary; where they are

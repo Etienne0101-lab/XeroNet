@@ -1040,7 +1040,10 @@ func appendDaemonEvent(opts options, event string, tier failover.Tier, detail st
 // Flags: --prober sim|real, --routing sim|ip, --probe-interval N,
 // --fault-injector URL, --max-cycles N (test/chaos only), --config,
 // --state-dir. Env fallbacks: NGPFI_PROBER, NGPFI_ROUTING,
-// NGPFI_FAULT_INJECTOR, NGPFI_PROBE_INTERVAL_S.
+// NGPFI_FAULT_INJECTOR, NGPFI_PROBE_INTERVAL_S. Phase 6 (ADR-031):
+// NGPFI_API_TOKEN, when set, enables bearer-token auth on the API
+// (GET /api/v1/health and /api/v1/openapi.yaml stay open as probes /
+// public spec); the token is never logged or written anywhere.
 func cmdDaemon(opts options) int {
 	proberName := opts.Prober
 	if proberName == "" {
@@ -1157,20 +1160,26 @@ func cmdDaemon(opts options) int {
 	if nodeID == "" {
 		nodeID = os.Getenv("NGPFI_NODE_ID")
 	}
+	// Phase 6 (ADR-031): the API token comes from the environment
+	// only — never from the config file, never rendered, never
+	// logged. Empty = no token auth (loopback-only binding is the
+	// protection; doctor warns on a non-loopback bind without one).
+	apiToken := os.Getenv("NGPFI_API_TOKEN")
 	err := daemon.Run(ctx, daemon.Config{
-		StateDir:      stateDir(opts),
-		ConfigPath:    cfgPath,
-		ProbeInterval: interval,
-		Prober:        pr,
-		Scanner:       scanner,
-		Routing:       rt,
-		MaxCycles:     opts.MaxCycles,
-		Logger:        lg,
-		MetricsAddr:   metricsAddr,
-		DeadmeshListen: deadmeshListen,
+		StateDir:         stateDir(opts),
+		ConfigPath:       cfgPath,
+		ProbeInterval:    interval,
+		Prober:           pr,
+		Scanner:          scanner,
+		Routing:          rt,
+		MaxCycles:        opts.MaxCycles,
+		Logger:           lg,
+		MetricsAddr:      metricsAddr,
+		DeadmeshListen:   deadmeshListen,
 		DTNFlushInterval: flushInterval,
-		Controller:    opts.Controller,
-		NodeID:        nodeID,
+		Controller:       opts.Controller,
+		NodeID:           nodeID,
+		APIToken:         apiToken,
 	})
 	if err != nil {
 		return failJSON(opts, ExitGeneric, err.Error())
@@ -1670,7 +1679,7 @@ func cmdLogs(opts options) int {
 	if opts.Layer != "" {
 		var filtered []string
 		for _, l := range lines {
-			if strings.Contains(l, "layer="+opts.Layer) || strings.Contains(l, "["+opts.Layer+"]") {
+			if lineHasLayer(l, opts.Layer) {
 				filtered = append(filtered, l)
 			}
 		}
@@ -1734,7 +1743,7 @@ func cmdLogsFollow(opts options, logPath string) int {
 						if l == "" {
 							continue
 						}
-						if opts.Layer != "" && !strings.Contains(l, "layer="+opts.Layer) && !strings.Contains(l, "["+opts.Layer+"]") {
+						if opts.Layer != "" && !lineHasLayer(l, opts.Layer) {
 							continue
 						}
 						fmt.Println(l)
@@ -1747,10 +1756,21 @@ func cmdLogsFollow(opts options, logPath string) int {
 	}
 }
 
+// lineHasLayer reports whether a log line belongs to a layer. Three
+// forms exist in the wild: the daemon's structured JSON lines
+// ({"layer":"l4-uplink",...} from appendDaemonEvent), plain
+// "layer=<name>" text, and "[<name>]" bracketed lines. Phase 6 fix:
+// the JSON form was silently missed by the --layer filter.
+func lineHasLayer(l, layer string) bool {
+	return strings.Contains(l, "layer="+layer) ||
+		strings.Contains(l, "["+layer+"]") ||
+		strings.Contains(l, "\"layer\":\""+layer+"\"")
+}
+
 func filterLogLines(lines []string, layer string) []string {
 	var out []string
 	for _, l := range lines {
-		if strings.Contains(l, "layer="+layer) || strings.Contains(l, "["+layer+"]") {
+		if lineHasLayer(l, layer) {
 			out = append(out, l)
 		}
 	}

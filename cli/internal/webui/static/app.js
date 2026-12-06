@@ -21,8 +21,31 @@
     });
   }
 
+  // Phase 6 (ADR-031): when the daemon runs with NGPFI_API_TOKEN,
+  // the API requires a Bearer token. The token is kept in
+  // sessionStorage only (never a cookie, never localStorage — it
+  // dies with the tab) and asked for once, on the first 401. GET
+  // /api/v1/health stays open, so the Health section works without
+  // a token; every other section prompts.
+  function apiToken() { return sessionStorage.getItem('ngpfi-api-token') || ''; }
   function get(path) {
-    return fetch(path).then(function (resp) {
+    var headers = {};
+    var tok = apiToken();
+    if (tok) headers['Authorization'] = 'Bearer ' + tok;
+    return fetch(path, { headers: headers }).then(function (resp) {
+      if (resp.status === 401 && !tok) {
+        var entered = window.prompt('This node requires an API token (NGPFI_API_TOKEN on the daemon):');
+        if (entered) {
+          sessionStorage.setItem('ngpfi-api-token', entered);
+          return fetch(path, { headers: { 'Authorization': 'Bearer ' + entered } }).then(function (r2) {
+            return r2.json().then(function (env) {
+              if (!r2.ok) throw new Error(env.message || ('HTTP ' + r2.status));
+              return env;
+            });
+          });
+        }
+        throw new Error('API requires a token (HTTP 401)');
+      }
       return resp.json().then(function (env) {
         if (!resp.ok) throw new Error(env.message || ('HTTP ' + resp.status));
         return env;

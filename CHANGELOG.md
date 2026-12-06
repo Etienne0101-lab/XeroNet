@@ -5,6 +5,69 @@ once the first release ships; Phase 0–5 use `0.N.0-phaseN` pre-release tags.
 
 ## [Unreleased]
 
+## [0.7.0-phase6] — 2026-12-06
+### Added
+- API token auth (ADR-031): `NGPFI_API_TOKEN` on the daemon enables
+  bearer auth — every endpoint except `GET /api/v1/health` and
+  `GET /api/v1/openapi.yaml` requires `Authorization: Bearer
+  <token>` (constant-time compare, 401 otherwise); without a token
+  the API is loopback-only by default with a startup warning on a
+  non-loopback bind. Token never logged, rendered, or returned.
+- Read-only services/logs/doctor API rows (ADR-032):
+  `GET /api/v1/services`, `GET /api/v1/logs`, `GET /api/v1/doctor`
+  are live; `POST /api/v1/services/{name}/start|stop` answer 404 —
+  service mutations stay CLI-only. No remote-execution endpoint.
+- Webhook bearer token (ADR-033): `NGPFI_ALERT_WEBHOOK_TOKEN` sent
+  as an `Authorization: Bearer` header on the change-only alert
+  webhook POST; token value and URL never logged.
+- Release signing (ADR-035): `make release-sign` signs the
+  checksummed amd64/arm64 artifacts with the releaser's own GPG key
+  (`GPG_KEYID` + `GNUPGHOME`, one line — see `SIGNING.md`); no key
+  is generated, stored, or shipped. `tests/integration/release-sign.sh`
+  proves the flow with a throwaway key (temp GNUPGHOME, deleted by
+  trap); no-key run exits 2 with the releaser step. Until a releaser
+  signs, artifacts are checksummed-but-unsigned.
+- Fresh-install smoke test (`tests/integration/fresh-install.sh`):
+  the release bundle installs into a clean root — all 4 installers
+  run, the binary reports `0.7.0-phase6`, validates the bundled
+  configs, renders deterministically. Honest scope: clean-root test,
+  no full VM in this sandbox (stated in the test header).
+- `docs/security-model.md` rewritten from the Phase 0 scope stub to
+  the as-built threat model, trust boundaries, key handling, and
+  audit checklist (ADR-036). All eight §10 docs + README verified
+  against the built system; stale claims corrected (no agent
+  protocol in any phase; no IDS; DoS mitigation is connection
+  tracking only; the jurisdiction reminder is a rendered
+  `jurisdiction-note.txt` under `/etc/ngpfi/`, not a printed
+  banner).
+### Changed
+- Toolchain upgraded to Go 1.27.4 (ADR-034): `govulncheck` clean;
+  Go 1.23.0 carried 45 reachable stdlib vulns. CI pins 1.27.4 in
+  both workflows.
+- `cli/internal/version` default is now `0.7.0-phase6-dev`
+  (release builds stamp `0.7.0-phase6` via `-ldflags`).
+- `ngpfi health` remote-node detail reworded from "no agent
+  protocol — Phase 6" to "no agent protocol built" (ADR-036);
+  the controller test assertion still passes on the new string.
+### Fixed
+- `docs/api/openapi.yaml`: pre-existing invalid YAML at line 103
+  fixed; spec is 0.7.0-phase6 and pinned byte-identical to the
+  handler spec by test.
+- `tests/integration/fresh-install.sh`: VERSION-extraction bug
+  fixed (the `awk -F' ?= ?'` parse silently produced nothing;
+  replaced with a `sed` extraction).
+- `ngpfi logs --layer` silently missed the daemon's own structured
+  JSON log lines (`{"layer":"l4-uplink",...}`): the filter matched
+  only `layer=<name>` text and `[<name>]` bracketed lines (ADR-037).
+  One `lineHasLayer` helper now matches all three forms, used by
+  `cmdLogs`, `cmdLogsFollow`, and `filterLogLines`.
+- Gate G6 coverage (ADR-037): `cli/internal/cli` was 62.8% against
+  the §11 >= 80% bar. Added `cli/internal/cli/cli_phase6_test.go`
+  (31 tests, no `t.Skip`) — every command handler through
+  `Execute()` with real state files, including the blocking serve
+  loops run in a goroutine and stopped with SIGTERM. Coverage is
+  now cli 87.4%, failover 92.0%, render 92.0%.
+
 ## [0.6.0-phase5] — 2026-12-06
 ### Added
 - Controller plane (`cli/internal/controller` + in-daemon `--controller`

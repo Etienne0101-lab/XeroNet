@@ -232,23 +232,43 @@ def main():
                 stdout=log, stderr=subprocess.STDOUT)
             node_procs[node] = (proc, log)
 
-        # --- wait for both nodes (generous: stamps + LoRa floor delays) ---
+        # --- wait for the initiator; reap the responder after it ---
+        # The responder lingers (ADR-038: 240 s quiet period) so the
+        # initiator's retries always find a live peer — waiting for
+        # its natural exit would stall every successful run by up to
+        # 240 s. The initiator exiting (0 or 1) ends the test: the
+        # responder is terminated here and judged on its result file,
+        # which it writes on every echo, not on its exit code.
         results = {}
         deadline = time.time() + NODE_TIMEOUT + 60
-        for node, (proc, log) in node_procs.items():
-            remaining = max(1, deadline - time.time())
+        init_proc, init_log = node_procs["mbn-01"]
+        resp_proc, resp_log = node_procs["mbn-02"]
+        try:
+            init_rc = init_proc.wait(timeout=max(1, deadline - time.time()))
+        except subprocess.TimeoutExpired:
+            init_proc.kill()
+            raise AssertionError("node mbn-01 did not finish within the timeout")
+        init_log.close()
+        node_procs["mbn-01"] = (None, None)
+        if resp_proc.poll() is None:
+            resp_proc.terminate()
             try:
-                rc = proc.wait(timeout=remaining)
+                resp_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                raise AssertionError(f"node {node} did not finish within the timeout")
-            log.close()
+                resp_proc.kill()
+                resp_proc.wait(timeout=5)
+        resp_log.close()
+        node_procs["mbn-02"] = (None, None)
+        for node in ("mbn-01", "mbn-02"):
             result_path = os.path.join(node_dirs[node]["state_dir"], "reticulum-result.json")
             results[node] = json.load(open(result_path)) if os.path.isfile(result_path) else {}
-            check(f"node {node} ({node_dirs[node]['role']}) exits 0", rc == 0,
-                  f"result={results[node]}")
-        for node in node_procs:
-            node_procs[node] = (None, None)
+        check("node mbn-01 (initiator) exits 0", init_rc == 0,
+              f"result={results['mbn-01']}")
+        # The responder was reaped above, so its exit code is
+        # "terminated", not 0: judge it on the result file it wrote
+        # when it echoed.
+        check("node mbn-02 (responder) echoed", results["mbn-02"].get("echo") is True,
+              f"result={results['mbn-02']}")
 
         init, resp = results["mbn-01"], results["mbn-02"]
         check("initiator link established (real RNS Link handshake)",

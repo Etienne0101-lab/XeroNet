@@ -1,16 +1,24 @@
-// Package api implements the Phase 5 REST API (ADR-024): the
-// /api/v1/* endpoints served by the daemon's HTTP server alongside
-// /metrics. Every endpoint returns the frozen envelope
+// Package api implements the Phase 5 REST API (ADR-024) with the
+// Phase 6 additions (ADR-031/032): the /api/v1/* endpoints served by
+// the daemon's HTTP server alongside /metrics. Every endpoint returns
+// the frozen envelope
 // {"status": "ok"|"degraded"|"error", "data": {...}, "message": "..."}
 // (docs/api/README.md); the exit-code → HTTP mapping is 0→200,
 // 2→422, 3→412, 4→200 + "status": "degraded". Handlers read only the
 // daemon's state files and the DTN store — no new daemons, no
-// privileged executor. The four Phase 6 rows (services, logs,
-// doctor) return 404, not stubs.
+// privileged executor. The services/logs/doctor rows are read-only
+// (Phase 6, ADR-032); service start/stop mutations stay CLI-only and
+// answer 404. When the daemon is configured with an API token
+// (NGPFI_API_TOKEN), every endpoint except GET /api/v1/health and
+// GET /api/v1/openapi.yaml requires Authorization: Bearer <token>
+// (ADR-031); /metrics is unauthenticated by design (loopback or
+// MGMT-VLAN scrape target) and the web UI shell at / is a static
+// asset whose data calls go through the token-protected API.
 package api
 
 import (
 	"context"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -19,11 +27,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"ngpfi/cli/internal/config"
 	"ngpfi/cli/internal/controller"
 	"ngpfi/cli/internal/deadmesh"
+	"ngpfi/cli/internal/doctor"
 	"ngpfi/cli/internal/dtn"
 	"ngpfi/cli/internal/failover"
 	"ngpfi/cli/internal/mesh"
@@ -36,13 +46,16 @@ import (
 // endpoint then answers 412). Controller gates the inventory/HA
 // endpoints: without --controller they answer 412 "controller loop
 // not enabled". LocalID is this host's node id for health
-// attribution ("" = the Aggregate default).
+// attribution ("" = the Aggregate default). Token, when non-empty,
+// is the bearer token RequireToken enforces (ADR-031); it is set by
+// the daemon from NGPFI_API_TOKEN and is never logged or rendered.
 type Server struct {
 	StateDir      string
 	Config        *config.Config
 	Controller    bool
 	LocalID       string
 	ProbeInterval time.Duration
+	Token         string
 }
 
 // New builds a Server.
@@ -50,9 +63,39 @@ func New(stateDir string, cfg *config.Config, controllerEnabled bool, localID st
 	return &Server{StateDir: stateDir, Config: cfg, Controller: controllerEnabled, LocalID: localID, ProbeInterval: probeInterval}
 }
 
-// Handler returns the API mux. Deferred Phase 6 rows are registered
-// explicitly so they answer 404 with the envelope instead of the
-// mux's bare 404.
+// RequireToken wraps an API handler with bearer-token auth (ADR-031).
+// With an empty token it passes through (loopback-only binding is the
+// protection then, and doctor warns on a non-loopback bind without a
+// token). With a token set, every request needs
+// "Authorization: Bearer <token>" except GET /api/v1/health (liveness
+// probe) and GET /api/v1/openapi.yaml (public spec). Comparison is
+// constant-time; a wrong token answers 401 with the frozen envelope.
+func RequireToken(token string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if token == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.Method == http.MethodGet && (r.URL.Path == "/api/v1/health" || r.URL.Path == "/api/v1/openapi.yaml") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if r.Header.Get("Authorization") == "" || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("{\"status\": \"error\", \"message\": \"unauthorized: Bearer token required\"}\n"))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// Handler returns the API mux. Service start/stop mutations are NOT
+// served here (Phase 6, ADR-032): they need a privileged
+// local executor, so they stay CLI-only and answer 404 with the
+// envelope instead of a stub response. The read-only rows
+// (services list, logs, doctor) are implemented below.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/version", s.handleVersion)
@@ -68,15 +111,107 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/controller/inventory", s.handleInventory)
 	mux.HandleFunc("/api/v1/ha/status", s.handleHAStatus)
 	mux.HandleFunc("/api/v1/openapi.yaml", s.handleOpenAPI)
-	// Deferred to Phase 6 (ADR-024): 404, never a stub response.
-	deferred := func(w http.ResponseWriter, r *http.Request) {
-		s.write(w, http.StatusNotFound, "error", nil, "deferred to Phase 6 (services/logs/doctor need a privileged local-executor design)")
-	}
-	mux.HandleFunc("/api/v1/services", deferred)
-	mux.HandleFunc("/api/v1/services/", deferred)
-	mux.HandleFunc("/api/v1/logs", deferred)
-	mux.HandleFunc("/api/v1/doctor", deferred)
+	mux.HandleFunc("/api/v1/services", s.handleServices)
+	mux.HandleFunc("/api/v1/services/", s.handleServices)
+	mux.HandleFunc("/api/v1/logs", s.handleLogs)
+	mux.HandleFunc("/api/v1/doctor", s.handleDoctor)
 	return mux
+}
+
+// handleServices serves GET /api/v1/services (read-only, ADR-032):
+// the same list `ngpfi services list` returns, from the loaded
+// deployment config (state "unknown" — the API reports configured
+// services, it does not probe the runtimes). POST
+// /api/v1/services/{name}/start|stop answers 404: mutations need
+// the node runtime (docker/proot) and stay CLI-only.
+func (s *Server) handleServices(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		s.write(w, http.StatusNotFound, "error", nil, "service start/stop is CLI-only (ngpfi services start|stop) — the API is read-only by design (ADR-032)")
+		return
+	}
+	if r.Method != http.MethodGet {
+		s.write(w, http.StatusMethodNotAllowed, "error", nil, "method not allowed")
+		return
+	}
+	if s.Config == nil {
+		s.write(w, http.StatusOK, "degraded", map[string]interface{}{"services": []interface{}{}}, "degraded: no config loaded — no services known (run the daemon with --config)")
+		return
+	}
+	var svcs []map[string]interface{}
+	for _, n := range s.Config.Nodes {
+		for _, svc := range n.Services {
+			svcs = append(svcs, map[string]interface{}{"node": n.ID, "service": svc, "state": "unknown"})
+		}
+	}
+	if svcs == nil {
+		svcs = []map[string]interface{}{}
+	}
+	s.write(w, http.StatusOK, "ok", map[string]interface{}{"services": svcs}, "")
+}
+
+// handleLogs serves GET /api/v1/logs?layer=L4 (read-only, ADR-032):
+// the last 50 lines of <state-dir>/ngpfi.log, the same tail
+// `ngpfi logs` prints. No follow mode over HTTP; no path parameter
+// (the file is fixed — there is no way to ask for another file).
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.write(w, http.StatusMethodNotAllowed, "error", nil, "method not allowed")
+		return
+	}
+	data, err := os.ReadFile(filepath.Join(s.StateDir, "ngpfi.log"))
+	if err != nil {
+		s.write(w, http.StatusOK, "degraded", map[string]interface{}{"lines": []interface{}{}}, "degraded: no logs yet (log file appears once a daemon runs)")
+		return
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if layer := r.URL.Query().Get("layer"); layer != "" {
+		var filtered []string
+		for _, l := range lines {
+			if strings.Contains(l, "layer="+layer) || strings.Contains(l, "["+layer+"]") {
+				filtered = append(filtered, l)
+			}
+		}
+		lines = filtered
+	}
+	if len(lines) > 50 {
+		lines = lines[len(lines)-50:]
+	}
+	if lines == nil {
+		lines = []string{}
+	}
+	s.write(w, http.StatusOK, "ok", map[string]interface{}{"lines": lines}, "")
+}
+
+// handleDoctor serves GET /api/v1/doctor (read-only, ADR-032): it
+// runs the same in-process checks as `ngpfi doctor` (host checks
+// plus the controller checks for this state dir) and returns the
+// full report. The envelope status follows the doctor exit codes:
+// 0 → ok, 4 → degraded, 3 → error with HTTP 412.
+func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.write(w, http.StatusMethodNotAllowed, "error", nil, "method not allowed")
+		return
+	}
+	identity := "/var/lib/ngpfi/reticulum"
+	if s.Config != nil && s.Config.Security.Reticulum.IdentityPath != "" {
+		identity = s.Config.Security.Reticulum.IdentityPath
+	}
+	rep := doctor.Run(identity)
+	nodes := 0
+	if s.Config != nil {
+		nodes = len(s.Config.Nodes)
+	}
+	for _, c := range doctor.RunControllerChecks(s.StateDir, nodes, s.Config != nil) {
+		rep.AddCheck(c)
+	}
+	switch rep.ExitCode() {
+	case 0:
+		s.write(w, http.StatusOK, "ok", rep, "")
+	case 4:
+		s.write(w, http.StatusOK, "degraded", rep, "")
+	default:
+		s.write(w, http.StatusPreconditionFailed, "error", rep, "doctor found failing checks")
+	}
 }
 
 func (s *Server) write(w http.ResponseWriter, code int, status string, data interface{}, message string) {

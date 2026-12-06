@@ -1,16 +1,19 @@
 # Deployment Guide — NGP-FI
 
-> **Status: Phase 5.** Gateway + edge provisioning, the failover
+> **Status: Phase 6.** Gateway + edge provisioning, the failover
 > daemon, the NYC Wi-Fi optimizer, the mesh/overlay installers, the
-> DTN/deadmesh daemons (Phase 4), and the controller plane (Phase 5)
-> are built and tested (see below). The deferred API rows
-> (services, logs, doctor — 404 until Phase 6) and token auth
-> (Phase 6) are not built; nothing here claims they work.
+> DTN/deadmesh daemons (Phase 4), the controller plane (Phase 5),
+> and the Phase 6 hardening (API token auth, read-only
+> services/logs/doctor API rows, webhook bearer token, release
+> signing) are built and tested (see below). Release tarballs are
+> available (`dist/ngpfi-<version>-linux-amd64|arm64.tar.gz`,
+> checksummed; signing is the releaser's one-line step — see
+> `SIGNING.md`).
 
 ## Prerequisites
 
-- Go 1.23+ toolchain (for building from source), or use a release tarball
-  (Phase 6).
+- Go 1.27.4 toolchain (for building from source), or use a release tarball
+  (Phase 6 — `dist/ngpfi-0.7.0-phase6-linux-amd64|arm64.tar.gz`).
 - A target machine per role (see `docs/hardware-bom.md`).
 - Root/sudo on the target for installers.
 - On the build/test host, `dnsmasq` + `dig` for the split-DNS e2e test
@@ -28,6 +31,28 @@ make build
 ./bin/ngpfi render config/examples/single-node.yaml --out ./out
 make test
 ```
+
+## Install from a release tarball (Phase 6)
+
+```sh
+tar xzf ngpfi-0.7.0-phase6-linux-amd64.tar.gz   # or -arm64
+cd ngpfi-0.7.0-phase6
+sha256sum -c SHA256SUMS
+./ngpfi version            # reports 0.7.0-phase6
+./ngpfi doctor
+./ngpfi validate config/examples/single-node.yaml
+sudo ./installers/install-gateway.sh --config my-network.yaml
+```
+
+The tarball carries the binary, `config/`, `installers/`, and
+README/LICENSE/CHANGELOG/DECISIONS/SIGNING. If the release is
+signed, verify first (`gpg --verify SHA256SUMS.asc SHA256SUMS`,
+then `sha256sum -c SHA256SUMS` — see `SIGNING.md`); unsigned
+releases are checksummed only, and `make release-sign` is the
+releaser's one-line step. The fresh-install smoke test
+(`tests/integration/fresh-install.sh`) proves a tarball installs
+into a clean root: all four installers run, the binary validates
+the bundled configs and renders deterministically.
 
 ## Configure your deployment
 
@@ -157,8 +182,14 @@ rendered controller nftables ruleset allows 9100/tcp + 22/tcp
 from the MGMT subnet only (default-deny otherwise). If the
 controller and the gateway are the same host (collapsed mode),
 loopback `127.0.0.1:9100` is enough. If you need the UI/API on a
-non-loopback bind without a controller, the fallback is
-loopback-only + SSH port-forward (token auth is Phase 6).
+non-loopback bind, set `NGPFI_API_TOKEN` on the daemon first:
+every API endpoint except `GET /api/v1/health` and
+`GET /api/v1/openapi.yaml` then requires
+`Authorization: Bearer <token>` (401 otherwise). Without a token
+the API is loopback-only by default, and the daemon logs a warning
+if it binds non-loopback without one. The web UI sends the token
+from `localStorage` when present; the loopback + SSH port-forward
+fallback needs no token.
 
 Enable order for a 5-node deployment: provision gateways first,
 then MBNs, then the edge node, and the controller **last** —

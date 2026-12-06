@@ -392,6 +392,30 @@ func RunControllerChecks(stateDir string, configNodeCount int, hasConfig bool) [
 		}
 	}
 
+	// --- API token auth (Phase 6, ADR-031) ---
+	// The daemon writes <state-dir>/api-auth ("token" or "none" —
+	// never the token value). A non-loopback bind without a token is
+	// a Warn: the MGMT-VLAN nftables rule is the only protection
+	// then, and an operator should set NGPFI_API_TOKEN. Loopback-only
+	// binds do not need a token.
+	if err == nil {
+		addr := strings.TrimSpace(string(addrData))
+		host, _, _ := strings.Cut(addr, ":")
+		loopback := host == "127.0.0.1" || host == "::1" || host == "localhost"
+		authData, aerr := os.ReadFile(filepath.Join(stateDir, "api-auth"))
+		if aerr != nil {
+			add("security.api-auth", Info, "no api-auth marker (daemon predates Phase 6 — restart it to record token state)")
+		} else if loopback {
+			add("security.api-auth", Pass, "API bound to loopback %s (token optional)", addr)
+		} else if strings.TrimSpace(string(authData)) == "token" {
+			add("security.api-auth", Pass, "API bound to %s with token auth enabled", addr)
+		} else {
+			add("security.api-auth", Warn, "API bound to %s WITHOUT a token — set NGPFI_API_TOKEN on the daemon (or bind loopback-only)", addr)
+		}
+	} else {
+		add("security.api-auth", Info, "no metrics-addr file (daemon not running — API auth not checkable)")
+	}
+
 	// --- keepalived (HA) ---
 	kaPath := "/etc/keepalived/keepalived.conf"
 	if _, err := os.Stat(kaPath); err != nil {

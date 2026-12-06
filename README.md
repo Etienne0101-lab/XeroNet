@@ -10,7 +10,7 @@ deadmesh-over-LoRa and DTN async resilience — into one deployable system.
 Nothing here reimplements Reticulum, BATMAN-adv, Meshtastic, or DTN; NGP-FI
 integrates the real implementations behind a declarative config.
 
-> **Status: Phase 5 — controller + observability.** The CLI, config schema +
+> **Status: Phase 6 — hardening + release.** The CLI, config schema +
 > validator, deterministic renderer, `doctor` preflight, failover
 > state machine, gateway/edge installers, L2 generators, L3 service
 > plane, split DNS, and `ngpfi apply` to real destinations exist and
@@ -30,14 +30,19 @@ integrates the real implementations behind a declarative config.
 > REST API + embedded web UI, `ngpfi_*` Prometheus metrics, two real
 > Grafana dashboards, alert rules (in-daemon + Prometheus), and
 > gateway HA as a rendered `keepalived.conf` with promotion inside
-> 10 s. See `CHANGELOG.md` and `DECISIONS.md`.
+> 10 s — and, as of 0.7.0-phase6, API token auth, read-only
+> services/logs/doctor API rows, webhook bearer token, the
+> release-signing flow, and the full doc set verified against the
+> built system. Release artifacts are checksummed; signing is the
+> releaser's one-line step (see `SIGNING.md`). See `CHANGELOG.md`
+> and `DECISIONS.md`.
 
 ## 60-second quickstart
 
 ```sh
 git clone https://github.com/Etienne0101-lab/XeroNet.git
 cd XeroNet
-make build          # needs Go 1.23+ on PATH (or GO=/path/to/go make build)
+make build          # needs Go 1.27.4+ on PATH (or GO=/path/to/go make build)
 ./bin/ngpfi doctor
 ./bin/ngpfi validate config/examples/single-node.yaml
 ./bin/ngpfi render config/examples/single-node.yaml --out ./out
@@ -61,7 +66,7 @@ L0  SUBSTRATE       Phones · PCs · radios · power management
 Node roles: `en-*` Edge · `mbn-*` Mesh Backbone · `gn-*` Gateway ·
 `cn-*` Controller. Roles are composable — one device may hold several in
 collapsed mode — but separation is the default. Full layer diagram, data
-flow, and role taxonomy: `docs/architecture.md` (Phase 0 scope stub).
+flow, and role taxonomy: `docs/architecture.md`.
 
 ## CLI
 
@@ -98,12 +103,12 @@ One YAML file provisions the whole deployment. Schema:
 `power.mode: acca` with no rootable node, a `depin` uplink with no DePIN
 adapter config, `resale: true` without `legal.authorization_ref`).
 
-## Installers (Phase 1 — built)
+## Installers (Phases 1/3/5 — built)
 
 `installers/install-{gateway,edge}.sh` — full provisioning, idempotent,
 `--dry-run` and `--root <dir>` (sandbox) supported. `install-mbn.sh`
-and `install-controller.sh` are still Phase 0 preflight stubs (Phases
-3/5). Gateway: OpenWrt image verify + UCI bundle + policy routing +
+(Phase 3) and `install-controller.sh` (Phase 5) are full provisioners
+too. Gateway: OpenWrt image verify + UCI bundle + policy routing +
 nftables (installed, not loaded) + split DNS + placeholder units +
 optional Wi-Fi client interface. Edge: VirtualAP + Termux profile +
 Homedroid/Podroid/Termux service plane. See
